@@ -30,6 +30,7 @@ router (model/serial/SIM).
 from __future__ import annotations
 
 import argparse
+import shlex
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -802,8 +803,10 @@ class Step:
         self.key = STEP_KEYS[title]
 
     def command_line(self) -> str:
+        # shlex.join: the failure message tells operators to PASTE these, and
+        # values such as "51-200 cm" or "GPS stál-fjórfótur" contain spaces.
         prefix = "receivers cfg" if self.runner == "cfg" else "tosGPS station"
-        return f"{prefix} {' '.join(self.argv)}"
+        return f"{prefix} {shlex.join(self.argv)}"
 
 
 def _set_attr_step(

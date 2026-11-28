@@ -1341,3 +1341,13 @@ def test_preflight_compares_cable_length_as_a_number():
         100, model="SEPVC6150L", cable_length="30"
     )
     assert _preflight(look) == []
+
+
+def test_printed_commands_survive_copy_paste():
+    """The failure message says to paste these; values contain spaces."""
+    import shlex
+
+    for step in _full_plan():
+        if step.argv:
+            words = shlex.split(step.command_line())
+            assert words[2:] == step.argv, step.title
