@@ -246,6 +246,35 @@ pending Síminn's record of the MSISDN; the dead modem SMS subsystem had no USSD
 
 ---
 
+## One-command greenfield: `cfg onboard-station`
+
+`receivers cfg onboard-station MANIFEST.yaml` runs steps 1–4 above from one
+manifest (`--example` prints a template). It delegates to the same verbs and
+is dry-run by default. **In dry-run it only prints the commands; it validates
+nothing against TOS.** If a step fails in `--no-dry-run`, the earlier steps
+are already in TOS and the run **cannot be resumed**. It prints the remaining
+commands to finish by hand.
+
+Keys that feed the IGS site log, so it does not publish defaults as fact:
+
+| Manifest key | TOS attribute | Site log |
+|---|---|---|
+| `geology.characteristic` / `bedrock_type` / `bedrock_condition` / `near_fault_zones` | station (forwarded to `tos station add`) | §1. If omitted, the catalog defaults bedrock / igneous / weathered / yes are published |
+| `station_plate` (NOAM\|EURA) | station `tectonic_plate` (via `tosGPS station set`) | §2. If omitted, it says UNKNOWN |
+| `monument.model` (required with `monument.height`) | monument model | §1 description + foundation. Must be a key of `MONUMENT_MODEL_TO_IGS` |
+| `monument.foundation_depth`, `monument.inscription` | monument (via `set-attr`) | §1 |
+| `antenna.radome` + `antenna.radome_serial` | radome joined by its own `move-device` | §4. The antenna move always passes `--no-radome` |
+| `antenna.azimuth`, `antenna.reference_point` | antenna | §4 alignment, ARP |
+
+- **There is no DOMES key.** A new station has no IERS DOMES number, so
+  §1 and the RINEX `MARKER NUMBER` stay blank (`domes_or_skip`). Once IERS
+  assigns one, run `cfg sync-from-tos --only rinex_marker_number`.
+- **TOS has no attribute** for §1 marker description and fracture spacing, or
+  for §3 elevation cutoff and §4 cable type/length. These always render as
+  template placeholders.
+- **Quote serials.** Unquoted `serial: 0015` is octal 13 to YAML, so the
+  manifest refuses it.
+
 ## Gotchas — read before you commit
 
 ### A. Session-split alignment (midnight vs noon)

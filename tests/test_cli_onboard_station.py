@@ -110,43 +110,285 @@ def test_derive_start_time_falls_back_to_today():
     assert provenance == "today"
 
 
+FULL_MANIFEST = {
+    "station_id": "GRNV",
+    "name": "Grenivík",
+    "lat": 65.9,
+    "lon": -18.1,
+    "height": 45.2,
+    "station_plate": "NOAM",
+    "geology": {
+        "characteristic": "bedrock",
+        "bedrock_type": "igneous",
+        "bedrock_condition": "jointed",
+        "near_fault_zones": "no",
+    },
+    "receiver": {"probe": "10.4.1.250", "type": "PolaRx5"},
+    "antenna": {
+        "serial": "0015",
+        "model": "SEPVC6150L",
+        "radome": "SCIS",
+        "radome_serial": "A0390",
+        "antenna_height": 0.0083,
+        "azimuth": 2.5,
+        "reference_point": "BPA",
+    },
+    "monument": {
+        "height": 1.2,
+        "model": "GPS stál-fjórfótur",
+        "foundation_depth": 1.5,
+        "inscription": "IMO GRNV",
+    },
+    "router": {"probe": "10.4.1.250"},
+}
+START = "2026-11-25T12:00:00"
+
+
+def _full_plan(dry_run: bool = False):
+    import copy
+
+    return build_plan(copy.deepcopy(FULL_MANIFEST), "4108674", START, dry_run)
+
+
+def _flag(argv, flag):
+    return argv[argv.index(flag) + 1]
+
+
 def test_build_plan_full_sequence():
-    m = {
-        "station_id": "GRNV",
-        "name": "Grenivík",
-        "lat": 65.9,
-        "lon": -18.1,
-        "height": 45.2,
-        "receiver": {"probe": "10.4.1.250", "type": "PolaRx5"},
-        "antenna": {
-            "serial": "0015",
-            "model": "SEPVC6150L",
-            "radome": "SCIS",
-            "radome_serial": "A0390",
-            "antenna_height": 0.0083,
-        },
-        "monument": {"height": 1.2, "model": "GPS stál-fjórfótur"},
-        "router": {"probe": "10.4.1.250"},
-    }
-    plan = build_plan(m, "4108674", "2026-11-25T12:00:00", dry_run=False)
-    titles = [s.title for s in plan]
-    assert titles == [
+    plan = _full_plan()
+    assert [s.title for s in plan] == [
         "station + site + stations.cfg",
+        "tectonic plate (site log §2)",
         "receiver warehouse intake",
         "receiver install",
         "antenna install",
+        "radome install (site log §4)",
+        "antenna reference point (site log §4)",
         "monument",
+        "monument foundation depth (site log §1)",
+        "monument inscription (site log §1)",
         "router (modem)",
         "SIM",
     ]
-    # The shared date must be propagated to every co-installed device.
+    # Every write-capable step commits in apply mode.
     for step in plan:
-        if "--no-dry-run" in step.argv:
-            assert "--no-dry-run" in step.argv
+        assert "--no-dry-run" in step.argv, step.title
     # The receiver install uses the probed serial.
-    receiver_install = plan[2].argv
-    assert "--serial" in receiver_install
-    assert "4108674" in receiver_install
+    assert _flag(plan[3].argv, "--serial") == "4108674"
+
+
+def test_build_plan_shares_one_install_instant():
+    """Every co-installed device is dated from the same instant (no session split)."""
+    dated = 0
+    for step in _full_plan():
+        for flag in ("--date", "--date-start"):
+            if flag in step.argv:
+                assert _flag(step.argv, flag) == START, step.title
+                dated += 1
+    # station, intake, receiver, antenna, radome, monument, modem, SIM
+    assert dated == 8
+
+
+def test_antenna_step_never_infers_the_radome():
+    by_title = {s.title: s for s in _full_plan()}
+    assert "--no-radome" in by_title["antenna install"].argv
+    assert _flag(by_title["antenna install"].argv, "--azimuth") == "2.5"
+
+
+def test_radome_installed_explicitly_by_serial():
+    argv = {s.title: s for s in _full_plan()}["radome install (site log §4)"].argv
+    assert argv[:3] == ["move-device", "--subtype", "radome"]
+    assert _flag(argv, "--serial") == "A0390"
+    assert _flag(argv, "--to") == "GRNV"
+
+
+def test_radome_none_gets_no_radome_step_but_still_no_radome_flag():
+    import copy
+
+    m = copy.deepcopy(FULL_MANIFEST)
+    m["antenna"]["radome"] = "NONE"
+    del m["antenna"]["radome_serial"]
+    by_title = {s.title: s for s in build_plan(m, "1", START, False)}
+    assert by_title["radome install (site log §4)"].argv == []
+    assert "--no-radome" in by_title["antenna install"].argv
+
+
+def test_tectonic_plate_goes_through_tos_with_the_renderer_spelling():
+    step = {s.title: s for s in _full_plan()}["tectonic plate (site log §2)"]
+    assert step.runner == "tos"
+    # Undated: tos station set dates it from the station's date_start.
+    assert step.argv == [
+        "set",
+        "GRNV",
+        "tectonic_plate",
+        "North America",
+        "--no-dry-run",
+    ]
+
+
+def test_geology_forwarded_to_add_tos_station():
+    argv = _full_plan()[0].argv
+    assert _flag(argv, "--geological-characteristic") == "bedrock"
+    assert _flag(argv, "--bedrock-type") == "igneous"
+    assert _flag(argv, "--bedrock-condition") == "jointed"
+    assert _flag(argv, "--is-near-fault-zones") == "no"
+
+
+def test_device_attribute_steps_carry_no_intent_and_no_date():
+    """A first-time add needs no --change/--correct; set-attr dates from the install."""
+    for step in _full_plan():
+        if step.argv[:1] == ["set-attr"]:
+            assert "--change" not in step.argv and "--correct" not in step.argv
+            assert "--date" not in step.argv
+    by_title = {s.title: s for s in _full_plan()}
+    fd = by_title["monument foundation depth (site log §1)"].argv
+    assert (_flag(fd, "--subtype"), _flag(fd, "--field"), _flag(fd, "--value")) == (
+        "monument",
+        "foundation_depth",
+        "1.5",
+    )
+
+
+def test_every_cfg_step_parses_through_the_real_parser():
+    """Guards against building a flag a verb does not have (fails only in apply)."""
+    from receivers.cli.onboard_station import _build_cfg_parser
+
+    parser = _build_cfg_parser()
+    for step in _full_plan():
+        if step.argv and step.runner == "cfg":
+            parser.parse_args(["cfg"] + step.argv)
+
+
+# ---------------------------------------------------------------------------
+# Manifest typing + site-log validation
+# ---------------------------------------------------------------------------
+
+BASE_YAML = "station_id: GRNV\nname: Grenivík\n"
+
+
+@pytest.mark.parametrize(
+    "extra, match",
+    [
+        ("antenna:\n  serial: 0015\n", "antenna.serial must be a quoted string"),
+        ("lat: 65.9\nlon: -18.1\n", "lat/lon/height go together"),
+        (
+            'antenna:\n  serial: "0015"\n  radome: SCIS\n',
+            "radome_serial is missing",
+        ),
+        ('antenna:\n  serial: ""\n', "M3G refuses"),
+        ("station_plate: PAC\n", "station_plate must be one of"),
+        ("geology:\n  bedrock_type: basalt\n", "geology.bedrock_type must be"),
+        ("geology:\n  near_fault_zones: maybe\n", "near_fault_zones must be"),
+        ("monument:\n  height: 1.2\n", "monument.model is required"),
+        ("monument:\n  height: 1.2\n  model: tripod\n", "no site-log mapping"),
+        ("date_start: 24/11/2026\n", "date_start must be"),
+        ("monument:\n  height: yes\n", "monument.height must be a number"),
+    ],
+)
+def test_manifest_refuses_site_log_hazards(tmp_path, extra, match):
+    path = _write_manifest(tmp_path, BASE_YAML + extra)
+    with pytest.raises(ValueError, match=match):
+        load_manifest(path)
+
+
+def test_manifest_coerces_lossless_yaml_types(tmp_path):
+    path = _write_manifest(
+        tmp_path,
+        BASE_YAML
+        + "date_start: 2026-11-24\n"
+        + "station_plate: eura\n"
+        + "geology:\n  near_fault_zones: no\n"
+        + "lat: 0\nlon: -18\nheight: 45\n",
+    )
+    m = load_manifest(path)
+    assert m["date_start"] == "2026-11-24"
+    assert m["station_plate"] == "EURA"
+    # Stored as yes/no: the renderer upper-cases it, so "false" would publish FALSE.
+    assert m["geology"]["near_fault_zones"] == "no"
+    assert m["lat"] == 0.0  # a zero coordinate is a coordinate
+
+
+def test_manifest_example_is_valid(tmp_path):
+    from receivers.cli.onboard_station import MANIFEST_EXAMPLE
+
+    load_manifest(_write_manifest(tmp_path, MANIFEST_EXAMPLE))
+
+
+# ---------------------------------------------------------------------------
+# Orchestrator (apply/dry-run wiring, with every external call stubbed)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def orchestrated(tmp_path, monkeypatch):
+    """Stub probes, clash check and both runners; record executed steps."""
+    import argparse
+    import types
+
+    import yaml
+
+    from receivers.cli import onboard_station as mod
+
+    manifest = dict(FULL_MANIFEST)
+    manifest["date_start"] = START
+    path = tmp_path / "m.yaml"
+    path.write_text(yaml.safe_dump(manifest, allow_unicode=True), encoding="utf-8")
+
+    calls: list = []
+    state = {"clashes": [], "fail_at": None}
+
+    def run(kind):
+        def _run(*a):
+            argv = a[-1]
+            calls.append((kind, list(argv)))
+            return 1 if state["fail_at"] == len(calls) else 0
+
+        return _run
+
+    monkeypatch.setattr(mod, "clash_check", lambda sid: state["clashes"])
+    monkeypatch.setattr(
+        mod,
+        "_probe_identity",
+        lambda *a: types.SimpleNamespace(
+            serial="4108674", model_raw="POLARX5", firmware_version="5.7.0"
+        ),
+    )
+    monkeypatch.setattr(mod, "_uptime_seconds", lambda *a: None)
+    monkeypatch.setattr(mod, "_probe_position", lambda *a: None)
+    monkeypatch.setattr(mod, "_run_cfg_subverb", run("cfg"))
+    monkeypatch.setattr(mod, "_run_tos_station_verb", run("tos"))
+
+    def go(*, apply: bool) -> int:
+        args = argparse.Namespace(manifest=str(path), no_dry_run=apply, json=False)
+        return mod.onboard_station(args)
+
+    return types.SimpleNamespace(go=go, calls=calls, state=state)
+
+
+def test_apply_runs_every_step_in_order_through_the_right_runner(orchestrated):
+    assert orchestrated.go(apply=True) == 0
+    expected = [(s.runner, s.argv) for s in _full_plan() if s.argv]
+    assert orchestrated.calls == expected
+
+
+def test_dry_run_executes_nothing(orchestrated):
+    assert orchestrated.go(apply=False) == 0
+    assert orchestrated.calls == []
+
+
+def test_clash_executes_nothing(orchestrated):
+    orchestrated.state["clashes"] = ["TOS: GRNV = Grenivík"]
+    assert orchestrated.go(apply=True) == 2
+    assert orchestrated.calls == []
+
+
+def test_failure_stops_the_sequence_and_lists_the_rest(orchestrated, capsys):
+    orchestrated.state["fail_at"] = 3  # receiver warehouse intake fails
+    assert orchestrated.go(apply=True) == 1
+    assert len(orchestrated.calls) == 3
+    err = capsys.readouterr().err
+    assert "Do not re-run" in err
+    assert "move-device --subtype radome" in err  # a later step, listed by hand
 
 
 def test_build_plan_skips_absent_sections():

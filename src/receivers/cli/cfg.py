@@ -1659,9 +1659,7 @@ def _parse_since(spec: str) -> datetime:
         delta = (
             timedelta(days=n)
             if unit == "d"
-            else timedelta(hours=n)
-            if unit == "h"
-            else timedelta(minutes=n)
+            else timedelta(hours=n) if unit == "h" else timedelta(minutes=n)
         )
         return datetime.now(UTC) - delta
     try:
@@ -2263,6 +2261,17 @@ def cmd_cfg_add_tos_station(args) -> int:
             ("--subtype", getattr(args, "subtype", None) or GPS_STATION_SUBTYPE),
             ("--operational-class", getattr(args, "operational_class", None)),
             ("--in-network-epos", getattr(args, "in_network_epos", None)),
+            # Site-log §1 geology. Forwarded so the FIRST write is the real
+            # value: left unset, `tos station add` stamps the catalog defaults
+            # (bedrock / igneous / weathered / near-fault yes) and the site
+            # log publishes them as fact.
+            (
+                "--geological-characteristic",
+                getattr(args, "geological_characteristic", None),
+            ),
+            ("--bedrock-type", getattr(args, "bedrock_type", None)),
+            ("--bedrock-condition", getattr(args, "bedrock_condition", None)),
+            ("--is-near-fault-zones", getattr(args, "is_near_fault_zones", None)),
             ("--server", getattr(args, "server", None)),
         ):
             if value:
@@ -5052,6 +5061,24 @@ and every RINEX header comes out incomplete.
         ),
     )
     ats.add_argument("--operational-class", help="Operational class (TOS default: B)")
+    ats.add_argument(
+        "--geological-characteristic",
+        help="Site-log §1 geologic characteristic, e.g. bedrock, clay, gravel "
+        "(TOS catalog default: bedrock)",
+    )
+    ats.add_argument(
+        "--bedrock-type",
+        help="igneous | metamorphic | sedimentary (TOS catalog default: igneous)",
+    )
+    ats.add_argument(
+        "--bedrock-condition",
+        help="fresh | jointed | weathered (TOS catalog default: weathered)",
+    )
+    ats.add_argument(
+        "--is-near-fault-zones",
+        metavar="yes|no",
+        help="Site-log §1 'Fault zones nearby' (TOS catalog default: yes)",
+    )
     ats.add_argument(
         "--in-network-epos",
         metavar="ja|nei",

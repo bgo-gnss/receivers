@@ -59,11 +59,70 @@ TOP_LEVEL_KEYS = (
     "participants",
     "regional_area",
     "station_plate",
+    "geology",
 )
 RECEIVER_KEYS = ("probe", "type", "control_port", "lan_ip", "in_tos")
-ANTENNA_KEYS = ("serial", "model", "radome", "radome_serial", "antenna_height")
-MONUMENT_KEYS = ("height", "model", "serial")
+ANTENNA_KEYS = (
+    "serial",
+    "model",
+    "radome",
+    "radome_serial",
+    "antenna_height",
+    "azimuth",
+    "reference_point",
+)
+MONUMENT_KEYS = ("height", "model", "serial", "foundation_depth", "inscription")
 ROUTER_KEYS = ("probe", "discover_phone_via")
+GEOLOGY_KEYS = (
+    "characteristic",
+    "bedrock_type",
+    "bedrock_condition",
+    "near_fault_zones",
+)
+
+#: Allowed values, from the TOS attribute descriptions (/admin_attribute_rows).
+BEDROCK_TYPES = ("igneous", "metamorphic", "sedimentary")
+BEDROCK_CONDITIONS = ("fresh", "jointed", "weathered")
+
+#: Manifest plate code → TOS ``tectonic_plate`` value. These are the exact
+#: strings the site-log renderer maps to "NORTH AMERICAN" / "EURASIAN"; any
+#: other spelling renders §2 as UNKNOWN (a new station is not in the legacy
+#: station-plate fallback file either).
+PLATE_NAMES = {"NOAM": "North America", "EURA": "Eurasia"}
+
+#: Manifest fields that must be YAML strings. Unquoted, YAML 1.1 turns
+#: ``serial: 0015`` into the int 13 (octal) — the wrong device would be
+#: looked up — so a non-string is refused, never coerced.
+_STRING_FIELDS: Tuple[Tuple[Optional[str], str], ...] = (
+    (None, "station_id"),
+    (None, "name"),
+    (None, "site_name"),
+    (None, "station_plate"),
+    (None, "regional_area"),
+    ("antenna", "serial"),
+    ("antenna", "model"),
+    ("antenna", "radome"),
+    ("antenna", "radome_serial"),
+    ("antenna", "reference_point"),
+    ("monument", "model"),
+    ("monument", "serial"),
+    ("monument", "inscription"),
+    ("geology", "characteristic"),
+    ("geology", "bedrock_type"),
+    ("geology", "bedrock_condition"),
+    ("router", "discover_phone_via"),
+)
+#: Manifest fields coerced to float (a bool is refused — YAML ``yes`` is True).
+_FLOAT_FIELDS: Tuple[Tuple[Optional[str], str], ...] = (
+    (None, "lat"),
+    (None, "lon"),
+    (None, "height"),
+    ("antenna", "antenna_height"),
+    ("antenna", "azimuth"),
+    ("monument", "height"),
+    ("monument", "foundation_depth"),
+)
+_DATE_RE = r"^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2})?)?$"
 
 #: Standard WAN→LAN forwards a PolaRX5 needs through its Teltonika router.
 STANDARD_PORT_FORWARDS = ("control", "ftp", "http")
@@ -97,10 +156,14 @@ antenna:
   radome: SCIS
   radome_serial: A0390
   antenna_height: 0.0083  # ARP height (optional; 0.0 if omitted)
+  # azimuth: 0.0          # site log §4 alignment from true N (default 0.0)
+  # reference_point: BPA  # site log §4 ARP, only if warehouse intake did not set it
 
 monument:
-  height: 1.20            # mark -> ARP (omit to skip the monument step with a warning)
+  height: 1.20            # mark -> monument top (omit to skip the monument step with a warning)
   model: GPS stál-fjórfótur   # e.g. 'GPS stál-fjórfótur' (steel quadripod)
+  # foundation_depth: 1.5     # site log §1 foundation depth (m)
+  # inscription: "IMO GRNV"   # site log §1 marker inscription
 
 router:
   probe: 10.4.1.250       # router IP for RutOS probe (modem + SIM); omit to skip
@@ -109,7 +172,20 @@ router:
 # acquisition_mode: download   # optional (download | stream)
 # participants: bgo@vedur.is  # optional; vitjun participant(s), default bgo@vedur.is
 # regional_area: north        # optional; station_areas.yaml area for the Grafana map
-# station_plate: NOAM         # optional; tectonic plate (NOAM|EURA) for yang's station-plate
+# station_plate: NOAM         # tectonic plate (NOAM|EURA): TOS tectonic_plate (site log §2)
+#                              #   + yang's station-plate; omitted → site log says UNKNOWN
+
+# Site-log §1 geology — omitted keys fall back to TOS catalog defaults
+# (bedrock / igneous / weathered / near faults yes), published as fact.
+# geology:
+#   characteristic: bedrock        # bedrock | clay | gravel | sand | …
+#   bedrock_type: igneous          # igneous | metamorphic | sedimentary
+#   bedrock_condition: jointed     # fresh | jointed | weathered
+#   near_fault_zones: true         # true | false
+
+# No IERS DOMES key: a new station has none. MARKER NUMBER / site-log §1
+# stay blank until IERS assigns one (then `cfg sync-from-tos --only
+# rinex_marker_number`). Never fill it with the 4-char code.
 """
 
 
@@ -128,7 +204,7 @@ def load_manifest(path: str) -> Dict[str, Any]:
     Returns the manifest as a dict, or raises :class:`ValueError` with a
     human-readable list of problems.
     """
-    import yaml  # type: ignore[import-untyped]
+    import yaml
 
     p = Path(path).expanduser()
     if not p.exists():
@@ -156,6 +232,7 @@ def load_manifest(path: str) -> Dict[str, Any]:
         ("antenna", ANTENNA_KEYS, "antenna"),
         ("monument", MONUMENT_KEYS, "monument"),
         ("router", ROUTER_KEYS, "router"),
+        ("geology", GEOLOGY_KEYS, "geology"),
     ):
         section = data.get(key)
         if section is None:
@@ -165,9 +242,166 @@ def load_manifest(path: str) -> Dict[str, Any]:
             continue
         errors.extend(_section_errors(section, allowed, key))
 
+    if not errors:
+        errors.extend(_type_errors(data))
+    if not errors:
+        errors.extend(_site_log_errors(data))
+
     if errors:
         raise ValueError("manifest validation failed:\n  - " + "\n  - ".join(errors))
     return data
+
+
+def _get(data: Dict[str, Any], section: Optional[str], key: str) -> Any:
+    holder = data if section is None else (data.get(section) or {})
+    return holder.get(key)
+
+
+def _set(data: Dict[str, Any], section: Optional[str], key: str, value: Any) -> None:
+    holder = data if section is None else data[section]
+    holder[key] = value
+
+
+def _type_errors(data: Dict[str, Any]) -> List[str]:
+    """Type-check (and coerce, where lossless) the manifest IN PLACE.
+
+    Runs before anything is probed or written: a YAML type surprise used to
+    surface only in apply mode, after step 1 had created an undeletable land
+    site.
+    """
+    import re
+    from datetime import date as _date
+
+    errors: List[str] = []
+    for section, key in _STRING_FIELDS:
+        value = _get(data, section, key)
+        if value is None or isinstance(value, str):
+            continue
+        label = key if section is None else f"{section}.{key}"
+        errors.append(
+            f"{label} must be a quoted string — YAML read it as "
+            f"{type(value).__name__} {value!r} (quote it: {label.split('.')[-1]}: \"...\")"
+        )
+
+    for section, key in _FLOAT_FIELDS:
+        value = _get(data, section, key)
+        if value is None:
+            continue
+        label = key if section is None else f"{section}.{key}"
+        if isinstance(value, bool):
+            errors.append(f"{label} must be a number, got {value!r}")
+            continue
+        try:
+            _set(data, section, key, float(value))
+        except (TypeError, ValueError):
+            errors.append(f"{label} must be a number, got {value!r}")
+
+    ds = data.get("date_start")
+    if ds is not None:
+        # YAML turns an unquoted 2026-11-24 into a date/datetime. That one is
+        # lossless, so coerce it rather than refuse.
+        if isinstance(ds, datetime):
+            ds = ds.strftime("%Y-%m-%dT%H:%M:%S")
+        elif isinstance(ds, _date):
+            ds = ds.isoformat()
+        if not isinstance(ds, str) or not re.match(_DATE_RE, ds):
+            errors.append(
+                f"date_start must be YYYY-MM-DD or YYYY-MM-DDTHH:MM[:SS], got {ds!r}"
+            )
+        else:
+            data["date_start"] = ds
+
+    coords = [data.get(k) for k in ("lat", "lon", "height")]
+    if any(c is not None for c in coords) and any(c is None for c in coords):
+        errors.append(
+            "lat/lon/height go together: give all three surveyed values or none "
+            "(a partial set used to be silently overwritten by the receiver probe)"
+        )
+    return errors
+
+
+def _site_log_errors(data: Dict[str, Any]) -> List[str]:
+    """Checks that keep the generated IGS site log truthful and M3G-valid."""
+    errors: List[str] = []
+    ant = data.get("antenna") or {}
+    geo = data.get("geology") or {}
+
+    if "serial" in ant and not str(ant["serial"]).strip():
+        # M3G answers 422 "check the Antenna section" on an empty serial.
+        errors.append("antenna.serial is empty — M3G refuses a site log without it")
+
+    radome = (ant.get("radome") or "").strip()
+    radome_serial = ant.get("radome_serial")
+    if radome and radome.upper() != "NONE" and not radome_serial:
+        errors.append(
+            f"antenna.radome is {radome} but antenna.radome_serial is missing — the "
+            "radome is installed by serial; without it site log §4 says NONE"
+        )
+    if radome_serial and (not radome or radome.upper() == "NONE"):
+        errors.append(
+            "antenna.radome_serial given but antenna.radome is NONE/absent — "
+            "set antenna.radome to the radome model"
+        )
+    if radome_serial and not ant.get("serial"):
+        errors.append("antenna.radome_serial needs antenna.serial (installed together)")
+
+    mon = data.get("monument") or {}
+    if mon.get("height") is not None:
+        # The renderer maps the TOS monument model to §1 "Monument
+        # Description" / "Foundation"; a missing or unmapped model silently
+        # publishes STEEL MAST / STEEL RODS.
+        from tostools.legacy.gps_metadata_functions import MONUMENT_MODEL_TO_IGS
+
+        model = mon.get("model")
+        if not model:
+            errors.append(
+                "monument.model is required with monument.height — without it "
+                "site log §1 publishes the STEEL MAST default"
+            )
+        elif model not in MONUMENT_MODEL_TO_IGS:
+            errors.append(
+                f"monument.model {model!r} has no site-log mapping; one of: "
+                + ", ".join(repr(k) for k in MONUMENT_MODEL_TO_IGS)
+            )
+
+    plate = data.get("station_plate")
+    if plate is not None:
+        code = plate.strip().upper()
+        if code not in PLATE_NAMES:
+            errors.append(
+                f"station_plate must be one of {', '.join(PLATE_NAMES)}, got {plate!r}"
+            )
+        else:
+            data["station_plate"] = code
+
+    for key, allowed in (
+        ("bedrock_type", BEDROCK_TYPES),
+        ("bedrock_condition", BEDROCK_CONDITIONS),
+    ):
+        value = geo.get(key)
+        if value is None:
+            continue
+        if value.strip().lower() not in allowed:
+            errors.append(
+                f"geology.{key} must be one of {', '.join(allowed)}, got {value!r}"
+            )
+        else:
+            geo[key] = value.strip().lower()
+
+    nfz = geo.get("near_fault_zones")
+    if nfz is not None:
+        # The site-log renderer upper-cases the stored value and only
+        # translates nei/já, so TOS must hold yes/no — a stored "true" would
+        # publish "Fault zones nearby : TRUE".
+        if isinstance(nfz, bool):
+            geo["near_fault_zones"] = "yes" if nfz else "no"
+        elif isinstance(nfz, str) and nfz.strip().lower() in ("yes", "no"):
+            geo["near_fault_zones"] = nfz.strip().lower()
+        else:
+            errors.append(
+                f"geology.near_fault_zones must be true/false (or yes/no), got {nfz!r}"
+            )
+    return errors
 
 
 # ---------------------------------------------------------------------------
@@ -410,9 +644,10 @@ def derive_start_time(
         return date_start, "manifest date_start"
     if from_uptime and uptime_s:
         instant = datetime.now(UTC) - timedelta(seconds=uptime_s)
-        return instant.strftime(
-            "%Y-%m-%dT%H:%M:%S"
-        ), f"receiver uptime ({uptime_s}s ago)"
+        return (
+            instant.strftime("%Y-%m-%dT%H:%M:%S"),
+            f"receiver uptime ({uptime_s}s ago)",
+        )
     if from_uptime:
         return datetime.now(UTC).strftime("%Y-%m-%d"), "today (uptime unavailable)"
     return datetime.now(UTC).strftime("%Y-%m-%d"), "today"
@@ -424,12 +659,52 @@ def derive_start_time(
 
 
 class Step:
-    """One onboarding step: a title and the argv that runs it (apply mode)."""
+    """One onboarding step: a title and the argv that runs it (apply mode).
 
-    def __init__(self, title: str, argv: List[str], note: str = ""):
+    ``runner`` picks the CLI the argv belongs to: ``"cfg"`` (a ``receivers
+    cfg`` verb) or ``"tos"`` (a GPS-profiled ``tosGPS station`` verb, for the
+    station attributes no cfg verb writes).
+    """
+
+    def __init__(
+        self, title: str, argv: List[str], note: str = "", runner: str = "cfg"
+    ):
         self.title = title
         self.argv = argv
         self.note = note
+        self.runner = runner
+
+    def command_line(self) -> str:
+        prefix = "receivers cfg" if self.runner == "cfg" else "tosGPS station"
+        return f"{prefix} {' '.join(self.argv)}"
+
+
+def _set_attr_step(
+    sid: str, subtype: str, field: str, value: Any, title: str, no_dry: List[str]
+) -> Step:
+    """``cfg set-attr`` for one device attribute, dated from the install.
+
+    No ``--date``: set-attr dates a first-time add from the device's install
+    date, which is the shared onboarding instant. No ``--change``/``--correct``
+    either — on a fresh install the value is absent, and if warehouse intake
+    already recorded a DIFFERENT one, set-attr refusing (and the run stopping)
+    is the right outcome: one of the two is wrong and a human must say which.
+    """
+    return Step(
+        title,
+        [
+            "set-attr",
+            "--station",
+            sid,
+            "--subtype",
+            subtype,
+            "--field",
+            field,
+            "--value",
+            str(value),
+        ]
+        + no_dry,
+    )
 
 
 def build_plan(m: Dict[str, Any], serial: str, start: str, dry_run: bool) -> List[Step]:
@@ -472,8 +747,38 @@ def build_plan(m: Dict[str, Any], serial: str, start: str, dry_run: bool) -> Lis
         argv += ["--operational-class", m["operational_class"]]
     if m.get("in_network_epos"):
         argv += ["--in-network-epos", m["in_network_epos"]]
+    geo = m.get("geology") or {}
+    for flag, key in (
+        ("--geological-characteristic", "characteristic"),
+        ("--bedrock-type", "bedrock_type"),
+        ("--bedrock-condition", "bedrock_condition"),
+        ("--is-near-fault-zones", "near_fault_zones"),
+    ):
+        if geo.get(key) is not None:
+            argv += [flag, str(geo[key])]
     argv += no_dry
     steps.append(Step("station + site + stations.cfg", argv))
+
+    # 1b. Tectonic plate (site log §2). A station attribute no cfg verb
+    #     writes, so it goes through tosGPS (GPS-profiled: the marker cannot
+    #     resolve to a SIL/DOAS station). Undated → the station's date_start.
+    plate = m.get("station_plate")
+    if plate:
+        steps.append(
+            Step(
+                "tectonic plate (site log §2)",
+                ["set", sid, "tectonic_plate", PLATE_NAMES[plate]] + no_dry,
+                runner="tos",
+            )
+        )
+    else:
+        steps.append(
+            Step(
+                "tectonic plate (site log §2)",
+                [],
+                "skipped: station_plate missing — site log §2 will say UNKNOWN",
+            )
+        )
 
     # 2. Receiver warehouse intake (skip when the box is already in TOS, e.g.
     #    a bench-intake spare — ``in_tos: true``).
@@ -536,21 +841,52 @@ def build_plan(m: Dict[str, Any], serial: str, start: str, dry_run: bool) -> Lis
         ]
         if ant.get("antenna_height") is not None:
             argv += ["--antenna-height", str(ant["antenna_height"])]
-        argv += ["--participants", participants]
+        if ant.get("azimuth") is not None:
+            argv += ["--azimuth", str(ant["azimuth"])]
+        # ALWAYS --no-radome: the companion-radome inference only works when
+        # exactly one radome shares the antenna's join, which is never true in
+        # a stocked warehouse — and with `radome: NONE` it could still move an
+        # unrelated unit. The radome is installed explicitly, by serial, below.
+        argv += ["--no-radome", "--participants", participants]
         argv += no_dry
-        radome = ant.get("radome")
-        steps.append(
-            Step(
-                "antenna install",
-                argv,
-                f"model={ant.get('model') or '?'}"
-                + (
-                    f", radome={radome} ({ant.get('radome_serial')})"
-                    if radome and radome.upper() != "NONE"
-                    else ", no radome"
-                ),
+        steps.append(Step("antenna install", argv, f"model={ant.get('model') or '?'}"))
+
+        radome = (ant.get("radome") or "").strip()
+        if radome and radome.upper() != "NONE":
+            argv = [
+                "move-device",
+                "--subtype",
+                "radome",
+                "--serial",
+                str(ant["radome_serial"]),
+                "--to",
+                sid,
+                "--date",
+                start,
+                "--participants",
+                participants,
+            ] + no_dry
+            steps.append(
+                Step(
+                    "radome install (site log §4)",
+                    argv,
+                    f"model={radome}",
+                )
             )
-        )
+        else:
+            steps.append(Step("radome install (site log §4)", [], "skipped: no radome"))
+
+        if ant.get("reference_point"):
+            steps.append(
+                _set_attr_step(
+                    sid,
+                    "antenna",
+                    "antenna_reference_point",
+                    ant["reference_point"],
+                    "antenna reference point (site log §4)",
+                    no_dry,
+                )
+            )
     else:
         steps.append(Step("antenna install", [], "skipped: antenna.serial missing"))
 
@@ -569,6 +905,30 @@ def build_plan(m: Dict[str, Any], serial: str, start: str, dry_run: bool) -> Lis
             argv += ["--model", mon["model"]]
         argv += no_dry
         steps.append(Step("monument", argv))
+        # add-monument has no flag for these; set-attr dates them from the
+        # monument's install (= start).
+        if mon.get("foundation_depth") is not None:
+            steps.append(
+                _set_attr_step(
+                    sid,
+                    "monument",
+                    "foundation_depth",
+                    mon["foundation_depth"],
+                    "monument foundation depth (site log §1)",
+                    no_dry,
+                )
+            )
+        if mon.get("inscription"):
+            steps.append(
+                _set_attr_step(
+                    sid,
+                    "monument",
+                    "inscription",
+                    mon["inscription"],
+                    "monument inscription (site log §1)",
+                    no_dry,
+                )
+            )
     else:
         steps.append(Step("monument", [], "skipped: monument.height missing"))
 
@@ -792,6 +1152,26 @@ def _run_cfg_subverb(parser: argparse.ArgumentParser, argv: List[str]) -> int:
     return handle_cfg_command(args)
 
 
+def _run_tos_station_verb(argv: List[str]) -> int:
+    """Run a ``tosGPS station`` verb (GPS-profiled). Returns its exit code.
+
+    Same handler + profile ``tosGPS`` itself dispatches to, so the marker is
+    resolved among GPS stations only.
+    """
+    from tostools.search_selectors import gps_profile
+    from tostools.tos import _station_main
+
+    try:
+        return int(_station_main(list(argv), profile=gps_profile()) or 0)
+    except SystemExit as exc:  # argparse bailed on a value we built
+        return int(exc.code or 2)
+
+
+def _have_coords(m: Dict[str, Any]) -> bool:
+    """All three coordinates present (``is None``: 0.0 is a coordinate)."""
+    return all(m.get(k) is not None for k in ("lat", "lon", "height"))
+
+
 # ---------------------------------------------------------------------------
 # Orchestrator
 # ---------------------------------------------------------------------------
@@ -858,7 +1238,7 @@ def onboard_station(args: argparse.Namespace) -> int:
                 f"⚠️  receiver unreachable at {rx_probe}:{rx_port or 28784} — "
                 "cannot derive serial/uptime"
             )
-            if not m.get("lat") or not m.get("lon") or not m.get("height"):
+            if not _have_coords(m):
                 warn(
                     "   No surveyed coordinates either — cannot continue in a useful way."
                 )
@@ -870,7 +1250,7 @@ def onboard_station(args: argparse.Namespace) -> int:
                 f"fw={identity.firmware_version}"
             )
             uptime_s = _uptime_seconds(str(rx_probe), int(rx_port or 28784))
-            if not (m.get("lat") and m.get("lon") and m.get("height")):
+            if not _have_coords(m):
                 pos = _probe_position(str(rx_probe), int(rx_port or 28784))
                 if pos:
                     m["lat"], m["lon"], m["height"] = pos
@@ -892,10 +1272,20 @@ def onboard_station(args: argparse.Namespace) -> int:
         warn("⚠️  antenna.serial missing — antenna install step will be skipped")
     if mon.get("height") is None:
         warn("⚠️  monument.height missing — monument step will be skipped")
-    if not (m.get("lat") and m.get("lon") and m.get("height")):
+    if not _have_coords(m):
         warn(
             "⚠️  no surveyed coordinates — using receiver PVT fix (metre-level, provisional)"
         )
+    geo = m.get("geology") or {}
+    defaulted = [k for k in GEOLOGY_KEYS if geo.get(k) is None]
+    if defaulted:
+        warn(
+            "⚠️  geology." + "/".join(defaulted) + " not given — TOS catalog defaults "
+            "(bedrock / igneous / weathered / near faults yes) will be published "
+            "in site log §1 as if surveyed"
+        )
+    if not m.get("station_plate"):
+        warn("⚠️  station_plate missing — site log §2 Tectonic Plate will say UNKNOWN")
 
     # ---- Build the plan --------------------------------------------------
     plan = build_plan(m, serial or "", start, dry_run)
@@ -913,7 +1303,7 @@ def onboard_station(args: argparse.Namespace) -> int:
             if step.note:
                 say(f"        {step.note}")
             if dry_run:
-                say(f"        → receivers cfg {' '.join(step.argv)}")
+                say(f"        → {step.command_line()}")
 
     if dry_run:
         say(
@@ -934,13 +1324,22 @@ def onboard_station(args: argparse.Namespace) -> int:
             )
             continue
         say(f"\n{'─' * 60}\n[{i}/{len(plan)}] {step.title}\n{'─' * 60}")
-        rc = _run_cfg_subverb(parser, step.argv)
+        if step.runner == "tos":
+            rc = _run_tos_station_verb(step.argv)
+        else:
+            rc = _run_cfg_subverb(parser, step.argv)
         if rc != 0:
             warn(f"❌ step {i} ({step.title}) failed with exit {rc} — stopping.")
+            # NOT re-runnable: step 1's land site cannot be deleted and the
+            # clash check now sees the station. Finish by hand from here.
             warn(
-                "   Nothing further was run. Fix the failure, then re-run; earlier "
-                "steps are idempotent (guarded against double-create)."
+                "   Steps before this one HAVE been written to TOS. Do not re-run "
+                "this manifest — fix the failure, then run the remaining steps "
+                "by hand:"
             )
+            for later in plan[i - 1 :]:
+                if later.argv:
+                    warn(f"     {later.command_line()}")
             return rc
 
     say(
