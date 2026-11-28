@@ -71,6 +71,7 @@ def test_the_expected_verb_set_is_registered(cfg_verbs):
         "history",
         "extract",
         "add-tos-station",
+        "onboard-station",
         "add-receiver",
         "add-antenna",
         "add-monument",

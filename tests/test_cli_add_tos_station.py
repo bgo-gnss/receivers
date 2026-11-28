@@ -393,3 +393,44 @@ def test_an_explicit_subtype_overrides_the_gps_default(parser, patched):
     assert rc == 0
     (argv,) = patched["tos_calls"]
     assert argv[argv.index("--subtype") + 1] == "SIL stöð"
+
+
+def test_geology_is_forwarded_to_tos_station_add(parser, patched):
+    """Site-log §1 geology reaches the FIRST write, not the catalog defaults."""
+    cmd_cfg_add_tos_station(
+        _args(
+            parser,
+            *BASE,
+            "--geological-characteristic",
+            "gravel",
+            "--bedrock-type",
+            "sedimentary",
+            "--bedrock-condition",
+            "fresh",
+            "--is-near-fault-zones",
+            "no",
+        )
+    )
+
+    (argv,) = patched["tos_calls"]
+    assert argv[argv.index("--geological-characteristic") + 1] == "gravel"
+    assert argv[argv.index("--bedrock-type") + 1] == "sedimentary"
+    assert argv[argv.index("--bedrock-condition") + 1] == "fresh"
+    assert argv[argv.index("--is-near-fault-zones") + 1] == "no"
+
+
+def test_geology_flags_parse_through_tostools(parser, patched):
+    """The forwarded flags must exist on the real `tos station add` parser."""
+    import argparse
+
+    from tostools.tos import _add_station_add_parser
+
+    cmd_cfg_add_tos_station(
+        _args(
+            parser, *BASE, "--bedrock-type", "igneous", "--is-near-fault-zones", "yes"
+        )
+    )
+    (argv,) = patched["tos_calls"]
+    root = argparse.ArgumentParser()
+    _add_station_add_parser(root.add_subparsers())
+    root.parse_args(argv[1:])  # drop the "station" verb

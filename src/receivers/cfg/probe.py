@@ -71,12 +71,84 @@ def _query_receiver_identity(
             identity.update(antenna_info)
 
         if not identity:
+            identity = _fallback_identity_from_lightweight_probe(
+                station_id, station_config
+            )
+
+        if not identity:
             logger.debug("[%s] receiver returned no identity dict", station_id)
             return None
         return identity
     except Exception as exc:  # noqa: BLE001
         logger.warning("[%s] receiver probe failed: %s", station_id, exc)
         return None
+
+
+def _fallback_identity_from_lightweight_probe(
+    station_id: str, station_config: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Rebuild identity from the lightweight SBF probe + static position.
+
+    The full health check (``get_health_status``) can return an empty
+    ``receiver_identity`` for a fw 5.7.0 receiver even though the lightweight
+    probe (block 5902) and ``getStaticPosGeodetic`` both succeed — the SBF
+    ``_send_sbf_request`` path the health check uses is a different code path
+    that fails for these blocks. Fall back to the two that work so
+    ``add-tos-station`` / ``cfg extract`` still get serial/model/firmware and a
+    position.
+    """
+    host = (station_config.get("router") or {}).get("ip")
+    if not host:
+        return {}
+    rx_cfg = station_config.get("receiver") or {}
+    port = int(rx_cfg.get("controlport") or 28784)
+    rtype = (station_config.get("receiver_type") or "polarx5").lower()
+
+    identity: Dict[str, Any] = {}
+    try:
+        from .device_probe import probe_receiver
+
+        rid = probe_receiver(
+            host, port, probe_type=rtype, station_id_hint=station_id, timeout=10
+        )
+        if rid:
+            identity["serial_number"] = rid.serial
+            identity["receiver_model"] = rid.model_raw
+            identity["firmware_version"] = rid.firmware_version
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("[%s] lightweight-probe fallback failed: %s", station_id, exc)
+
+    # Static position (the web UI's own source), via the ASCII command.
+    try:
+        from ..config.receivers_config import get_receivers_config
+        from ..septentrio.tcp_client import PolaRX5TCPClient
+
+        cfg = get_receivers_config().get_receiver_config("polarx5")
+        client = PolaRX5TCPClient(
+            host,
+            station_id,
+            port,
+            timeout=8,
+            username=cfg.get("tcp_username"),
+            password=cfg.get("tcp_password"),
+            firmware_version="5.7.0",
+        )
+        if client.connect():
+            try:
+                resp = client.send_command("getStaticPosGeodetic", wait_time=0.8)
+            finally:
+                client.disconnect()
+            for line in resp.splitlines():
+                if line.strip().startswith("StaticPosGeodetic"):
+                    parts = [p.strip() for p in line.split(",")]
+                    if len(parts) >= 5:
+                        identity["latitude"] = float(parts[2])
+                        identity["longitude"] = float(parts[3])
+                        identity["height"] = float(parts[4])
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("[%s] static-position fallback failed: %s", station_id, exc)
+
+    return identity
 
 
 def _query_antenna_info(
@@ -122,7 +194,7 @@ def _query_tos(station_id: str) -> Optional[Dict[str, Any]]:
     try:
         client = TOSClient()
         data = client.get_complete_station_metadata(station_id)
-        return data
+        return data if isinstance(data, dict) else None
     except Exception as exc:  # noqa: BLE001
         logger.warning("[%s] TOS query failed: %s", station_id, exc)
         return None

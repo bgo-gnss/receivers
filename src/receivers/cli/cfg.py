@@ -2261,6 +2261,17 @@ def cmd_cfg_add_tos_station(args) -> int:
             ("--subtype", getattr(args, "subtype", None) or GPS_STATION_SUBTYPE),
             ("--operational-class", getattr(args, "operational_class", None)),
             ("--in-network-epos", getattr(args, "in_network_epos", None)),
+            # Site-log §1 geology. Forwarded so the FIRST write is the real
+            # value: left unset, `tos station add` stamps the catalog defaults
+            # (bedrock / igneous / weathered / near-fault yes) and the site
+            # log publishes them as fact.
+            (
+                "--geological-characteristic",
+                getattr(args, "geological_characteristic", None),
+            ),
+            ("--bedrock-type", getattr(args, "bedrock_type", None)),
+            ("--bedrock-condition", getattr(args, "bedrock_condition", None)),
+            ("--is-near-fault-zones", getattr(args, "is_near_fault_zones", None)),
             ("--server", getattr(args, "server", None)),
         ):
             if value:
@@ -5051,6 +5062,24 @@ and every RINEX header comes out incomplete.
     )
     ats.add_argument("--operational-class", help="Operational class (TOS default: B)")
     ats.add_argument(
+        "--geological-characteristic",
+        help="Site-log §1 geologic characteristic, e.g. bedrock, clay, gravel "
+        "(TOS catalog default: bedrock)",
+    )
+    ats.add_argument(
+        "--bedrock-type",
+        help="igneous | metamorphic | sedimentary (TOS catalog default: igneous)",
+    )
+    ats.add_argument(
+        "--bedrock-condition",
+        help="fresh | jointed | weathered (TOS catalog default: weathered)",
+    )
+    ats.add_argument(
+        "--is-near-fault-zones",
+        metavar="true|false",
+        help="Site-log §1 'Fault zones nearby' — TOS boolean (catalog default: yes)",
+    )
+    ats.add_argument(
         "--in-network-epos",
         metavar="ja|nei",
         help="In the EPOS network (TOS default: nei)",
@@ -5099,6 +5128,83 @@ and every RINEX header comes out incomplete.
         "--json", action="store_true", help="Emit a structured JSON summary"
     )
     ats.set_defaults(func=cmd_cfg_add_tos_station)
+
+
+def cmd_cfg_onboard_station(args) -> int:
+    """``cfg onboard-station`` — manifest-driven greenfield station onboarding.
+
+    Thin wrapper: the whole orchestrator lives in
+    :mod:`receivers.cli.onboard_station` so it can be imported and tested
+    without pulling the full 9k-line cfg module into scope.
+    """
+    from .onboard_station import onboard_station
+
+    return onboard_station(args)
+
+
+def _add_onboard_station_parser(cfg_subparsers) -> None:
+    """Register ``receivers cfg onboard-station``."""
+    from .onboard_station import MANIFEST_EXAMPLE
+
+    ob = cfg_subparsers.add_parser(
+        "onboard-station",
+        help="Greenfield onboarding: manifest-driven station + devices + telemetry",
+        description=(
+            "Collapse the full greenfield onboarding sequence into one command: "
+            "probe the receiver once, clash-check the 4-char code against the "
+            "GAMIT station.info, derive the install date (manifest / receiver "
+            "uptime / today), then run add-tos-station → add-receiver → "
+            "move-device (receiver) → move-device (antenna) → add-monument → "
+            "replace-modem → replace-sim in order, propagating the SAME date to "
+            "every device so the TOS session does not split. Both modes first run a "
+            "read-only TOS preflight (marker free, device serials present, in a "
+            "warehouse, right model) that fails closed. Dry-run by default; "
+            "--no-dry-run executes the sequence, journals each finished step and "
+            "stops at the first failure — continue it with --resume. Delegates "
+            "to the existing cfg verbs — no TOS write is reimplemented here."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Manifest example:\n" + MANIFEST_EXAMPLE + "\n\n"
+        "The only human inputs are the 4-char code + name, surveyed coordinates "
+        "(optional), the monument height, and the warehouse antenna serial. "
+        "Everything else is probed.",
+    )
+    ob.add_argument(
+        "--manifest",
+        required=True,
+        metavar="FILE",
+        help="YAML onboarding manifest (see epilog for the schema)",
+    )
+    ob.add_argument(
+        "--no-dry-run",
+        action="store_true",
+        help="Execute the onboarding sequence; without this flag only the probe, "
+        "clash-check and plan are printed (nothing written)",
+    )
+    ob.add_argument(
+        "--resume",
+        action="store_true",
+        help="Continue a run that stopped part-way, from its journal "
+        "(~/.cache/gps_receivers/onboard/<SID>.json): reuses its install "
+        "instant, serial and position, skips the steps it finished",
+    )
+    ob.add_argument(
+        "--mark-done",
+        nargs="+",
+        metavar="STEP",
+        help="With --resume: record these steps as finished by hand "
+        "(keys as printed by the failure message, e.g. antenna-install)",
+    )
+    ob.add_argument(
+        "--skip-preflight",
+        action="store_true",
+        help="Real run only: do not verify the TOS inputs before writing "
+        "(e.g. when TOS's fuzzy serial search misses a device that exists)",
+    )
+    ob.add_argument(
+        "--json", action="store_true", help="Emit a structured JSON summary"
+    )
+    ob.set_defaults(func=cmd_cfg_onboard_station)
 
     # ------------------------------------------------------------------
     # add-receiver — warehouse intake via tostools.device (step 6)
@@ -8077,6 +8183,7 @@ def create_cfg_parser(subparsers) -> None:
     _add_history_parser(cfg_subparsers)
     _add_extract_parser(cfg_subparsers)
     _add_add_tos_station_parser(cfg_subparsers)
+    _add_onboard_station_parser(cfg_subparsers)
     _add_add_receiver_parser(cfg_subparsers)
     _add_add_antenna_parser(cfg_subparsers)
     _add_add_monument_parser(cfg_subparsers)
@@ -8741,8 +8848,7 @@ def _discover_phone(args, *, dry_run: bool) -> Optional[str]:
 
     station = args.station
     body = (
-        f"{station} SIM number check ({_normalise_date_arg(args.date) or 'now'})"
-        f"{token}"
+        f"{station} SIM number check ({_normalise_date_arg(args.date) or 'now'}){token}"
     )
     mode = "[DRY-RUN] would send" if dry_run else "sending"
     print(
