@@ -1351,3 +1351,27 @@ def test_printed_commands_survive_copy_paste():
         if step.argv:
             words = shlex.split(step.command_line())
             assert words[2:] == step.argv, step.title
+
+
+def test_cutoff_probe_retries_a_lost_reply(monkeypatch):
+    """First reply empty (a concurrent session), second complete."""
+    from receivers.cli import onboard_station as mod
+    from receivers.septentrio import tcp_client
+
+    replies = iter(["", "  ElevationMask, Tracking, 0\n  ElevationMask, PVT, 0\n"])
+
+    class FakeClient:
+        def __init__(self, *a, **k):
+            pass
+
+        def connect(self):
+            return True
+
+        def send_command(self, cmd, wait_time=0.0):
+            return next(replies)
+
+        def disconnect(self):
+            pass
+
+    monkeypatch.setattr(tcp_client, "PolaRX5TCPClient", FakeClient)
+    assert mod._probe_elevation_cutoff("10.0.0.1", 28784) == 0.0

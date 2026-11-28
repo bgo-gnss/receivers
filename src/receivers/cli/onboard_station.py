@@ -676,10 +676,20 @@ def _probe_elevation_cutoff(host: str, port: int) -> Optional[float]:
         if not client.connect():
             return None
         try:
-            resp = client.send_command("getElevationMask", wait_time=0.8)
+            # One retry: the receiver answers this (it is in the web UI), but a
+            # reply can be lost while another session (the 5-min health job)
+            # is on the control port — HRIC/VFLS returned nothing on a single
+            # 0.8 s attempt and a full answer seconds later (2026-11-28).
+            value = None
+            for _ in range(2):
+                value = parse_elevation_mask(
+                    client.send_command("getElevationMask", wait_time=2.0)
+                )
+                if value is not None:
+                    break
         finally:
             client.disconnect()
-        return parse_elevation_mask(resp)
+        return value
     except Exception:  # noqa: BLE001 — optional, the renderer defaults to 0
         return None
 
