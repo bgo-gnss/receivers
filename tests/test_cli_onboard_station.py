@@ -373,23 +373,96 @@ def test_manifest_example_is_valid(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+class FakeLookup:
+    """In-memory :class:`onboard_preflight.Lookup`. Default = a clean warehouse.
+
+    The antenna 0015 (SEPVC6150L) and radome A0390 (SCIS) from FULL_MANIFEST
+    sit in warehouse 1; the probed receiver is not in TOS yet; GRNV is free.
+    """
+
+    WAREHOUSE = (1, "location", "B9 - Kjallari - Jörð")
+
+    def __init__(self):
+        self.markers: set = set()
+        self.gps: dict = {}
+        self.names: dict = {}
+        self.devices = {
+            ("antenna", "0015"): _entity(100, model="SEPVC6150L"),
+            ("radome", "A0390"): _entity(101, model="SCIS"),
+        }
+        self.parents = {100: self.WAREHOUSE, 101: self.WAREHOUSE}
+        self.fail = False
+
+    def _check(self):
+        from receivers.cli.onboard_preflight import PreflightUnavailableError
+
+        if self.fail:
+            raise PreflightUnavailableError("TOS read /entity/1/ failed: timeout")
+
+    def marker_taken(self, sid):
+        self._check()
+        return sid in self.markers or sid in self.gps
+
+    def gps_station(self, sid):
+        self._check()
+        return self.gps.get(sid)
+
+    def entity_name(self, eid):
+        self._check()
+        return self.names.get(eid)
+
+    def device(self, subtype, serial):
+        self._check()
+        return self.devices.get((subtype, serial))
+
+    def open_parent(self, eid):
+        self._check()
+        return self.parents.get(eid)
+
+    def install(self, subtype, serial, eid, station_eid=500):
+        """Put a device in TOS and join it to ``station_eid``."""
+        self.devices[(subtype, serial)] = _entity(eid)
+        self.parents[eid] = (station_eid, "station", "GRNV")
+
+
+def _entity(eid, **attrs):
+    return {
+        "id_entity": eid,
+        "attributes": [
+            {"code": k, "value": v, "date_to": None} for k, v in attrs.items()
+        ],
+    }
+
+
 @pytest.fixture
 def orchestrated(tmp_path, monkeypatch):
-    """Stub probes, clash check and both runners; record executed steps."""
+    """Stub probes, clash check, TOS reads and both runners; record steps.
+
+    The journal lands under ``tmp_path`` (XDG_CACHE_HOME), so a test sees
+    exactly the journal its own runs wrote.
+    """
     import argparse
+    import copy
     import types
 
     import yaml
 
     from receivers.cli import onboard_station as mod
 
-    manifest = dict(FULL_MANIFEST)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    manifest = copy.deepcopy(FULL_MANIFEST)
     manifest["date_start"] = START
     path = tmp_path / "m.yaml"
-    path.write_text(yaml.safe_dump(manifest, allow_unicode=True), encoding="utf-8")
 
     calls: list = []
-    state = {"clashes": [], "fail_at": None}
+    state = {
+        "clashes": [],
+        "clash_tos": [],
+        "fail_at": None,
+        "uptime": None,
+        "manifest": manifest,
+    }
+    look = FakeLookup()
 
     def run(kind):
         def _run(*a):
@@ -399,7 +472,11 @@ def orchestrated(tmp_path, monkeypatch):
 
         return _run
 
-    monkeypatch.setattr(mod, "clash_check", lambda sid: state["clashes"])
+    def clash(sid, include_tos=True):
+        state["clash_tos"].append(include_tos)
+        return state["clashes"]
+
+    monkeypatch.setattr(mod, "clash_check", clash)
     monkeypatch.setattr(
         mod,
         "_probe_identity",
@@ -407,27 +484,57 @@ def orchestrated(tmp_path, monkeypatch):
             serial="4108674", model_raw="POLARX5", firmware_version="5.7.0"
         ),
     )
-    monkeypatch.setattr(mod, "_uptime_seconds", lambda *a: None)
+    monkeypatch.setattr(mod, "_uptime_seconds", lambda *a: state["uptime"])
     monkeypatch.setattr(mod, "_probe_position", lambda *a: None)
     monkeypatch.setattr(mod, "_run_cfg_subverb", run("cfg"))
     monkeypatch.setattr(mod, "_run_tos_station_verb", run("tos"))
+    monkeypatch.setattr(mod, "_tos_lookup", lambda: look)
 
-    def go(*, apply: bool) -> int:
-        args = argparse.Namespace(manifest=str(path), no_dry_run=apply, json=False)
+    def go(*, apply: bool, resume=False, mark_done=None, skip_preflight=False):
+        path.write_text(
+            yaml.safe_dump(state["manifest"], allow_unicode=True), encoding="utf-8"
+        )
+        args = argparse.Namespace(
+            manifest=str(path),
+            no_dry_run=apply,
+            json=False,
+            resume=resume,
+            mark_done=mark_done,
+            skip_preflight=skip_preflight,
+        )
         return mod.onboard_station(args)
 
-    return types.SimpleNamespace(go=go, calls=calls, state=state)
+    def journal():
+        from receivers.cli.onboard_journal import Journal
+
+        return Journal.load("GRNV")
+
+    return types.SimpleNamespace(
+        go=go, calls=calls, state=state, look=look, journal=journal
+    )
+
+
+def _keys_run(calls):
+    """Journal keys of the recorded calls, via the full plan's argv."""
+    from receivers.cli.onboard_journal import comparable_argv
+
+    by_argv = {tuple(comparable_argv(s.argv)): s.key for s in _full_plan() if s.argv}
+    return [by_argv[tuple(comparable_argv(argv))] for _, argv in calls]
 
 
 def test_apply_runs_every_step_in_order_through_the_right_runner(orchestrated):
     assert orchestrated.go(apply=True) == 0
     expected = [(s.runner, s.argv) for s in _full_plan() if s.argv]
     assert orchestrated.calls == expected
+    j = orchestrated.journal()
+    assert j.complete and j.start == START and j.serial == "4108674"
+    assert set(j.completed) == {s.key for s in _full_plan() if s.argv}
 
 
 def test_dry_run_executes_nothing(orchestrated):
     assert orchestrated.go(apply=False) == 0
     assert orchestrated.calls == []
+    assert orchestrated.journal() is None  # a dry run leaves no journal
 
 
 def test_clash_executes_nothing(orchestrated):
@@ -436,13 +543,192 @@ def test_clash_executes_nothing(orchestrated):
     assert orchestrated.calls == []
 
 
-def test_failure_stops_the_sequence_and_lists_the_rest(orchestrated, capsys):
+def test_failure_stops_the_sequence_and_says_how_to_resume(orchestrated, capsys):
     orchestrated.state["fail_at"] = 3  # receiver install fails
     assert orchestrated.go(apply=True) == 1
     assert len(orchestrated.calls) == 3
     err = capsys.readouterr().err
     assert "Do not re-run" in err
+    assert "--resume" in err and "--mark-done receiver-install" in err
     assert "move-device --subtype radome" in err  # a later step, listed by hand
+    j = orchestrated.journal()
+    assert j.failed == "receiver-install" and not j.complete
+    assert set(j.completed) == {"station", "receiver-intake"}
+
+
+# -- resume ------------------------------------------------------------------
+
+
+def _fail_then_resume(o, fail_at=3):
+    """First run dies at call ``fail_at``; TOS then holds the station."""
+    o.state["fail_at"] = fail_at
+    assert o.go(apply=True) == 1
+    first = list(o.calls)
+    o.calls.clear()
+    o.state["fail_at"] = None
+    o.look.gps["GRNV"] = 500
+    o.look.names[500] = "Grenivík"
+    # step 2 (add-receiver) put the receiver in the warehouse
+    o.look.devices[("gnss_receiver", "4108674")] = _entity(300)
+    o.look.parents[300] = FakeLookup.WAREHOUSE
+    return first
+
+
+def test_resume_runs_only_the_steps_left(orchestrated):
+    first = _fail_then_resume(orchestrated)
+    assert orchestrated.go(apply=True, resume=True) == 0
+    full = [k for k in (s.key for s in _full_plan() if s.argv)]
+    # the failed step runs again, then everything after it — nothing before
+    assert _keys_run(orchestrated.calls) == full[2:]
+    assert _keys_run(first) == full[:3]
+    assert orchestrated.journal().complete
+
+
+def test_resume_reuses_the_first_runs_install_instant(orchestrated):
+    """Uptime moves on between runs; the resumed devices must not."""
+    m = orchestrated.state["manifest"]
+    del m["date_start"]
+    m["date_from_uptime"] = True
+    orchestrated.state["uptime"] = 3600
+    _fail_then_resume(orchestrated)
+    first_start = orchestrated.journal().start
+    orchestrated.state["uptime"] = 7 * 86400  # a re-derivation would differ
+    assert orchestrated.go(apply=True, resume=True) == 0
+    dates = {
+        argv[argv.index(f) + 1]
+        for _, argv in orchestrated.calls
+        for f in ("--date", "--date-start")
+        if f in argv
+    }
+    assert dates == {first_start}
+
+
+def test_resume_skips_only_the_tos_part_of_the_clash_check(orchestrated):
+    _fail_then_resume(orchestrated)
+    assert orchestrated.go(apply=True, resume=True) == 0
+    assert orchestrated.state["clash_tos"] == [True, False]
+
+
+def test_resume_refuses_a_manifest_edited_under_a_written_step(orchestrated, capsys):
+    _fail_then_resume(orchestrated)
+    orchestrated.state["manifest"]["lat"] = 66.0  # step 1 already wrote 65.9
+    assert orchestrated.go(apply=True, resume=True) == 2
+    assert orchestrated.calls == []
+    assert "station: ran" in capsys.readouterr().err
+
+
+def test_resume_accepts_a_fix_to_the_step_that_failed(orchestrated):
+    _fail_then_resume(orchestrated, fail_at=4)  # antenna install failed
+    orchestrated.state["manifest"]["antenna"]["azimuth"] = 3.0
+    assert orchestrated.go(apply=True, resume=True) == 0
+    first = orchestrated.calls[0][1]
+    assert first[:3] == ["move-device", "--subtype", "antenna"]
+    assert first[first.index("--azimuth") + 1] == "3.0"
+
+
+def test_resume_marks_a_half_written_install_done(orchestrated, capsys):
+    """move-device joined the receiver, then died on the vitjun."""
+    _fail_then_resume(orchestrated)
+    orchestrated.look.install("gnss_receiver", "4108674", 300)
+    assert orchestrated.go(apply=True, resume=True) == 0
+    assert "receiver-install" not in _keys_run(orchestrated.calls)
+    assert "already joined" in capsys.readouterr().err
+    assert orchestrated.journal().completed["receiver-install"]["by_hand"] is False
+
+
+def test_resume_reruns_the_failed_install_when_not_joined(orchestrated):
+    _fail_then_resume(orchestrated)
+    assert orchestrated.go(apply=True, resume=True) == 0
+    assert _keys_run(orchestrated.calls)[0] == "receiver-install"
+
+
+def test_mark_done_skips_a_step_finished_by_hand(orchestrated):
+    _fail_then_resume(orchestrated)
+    assert orchestrated.go(apply=True, resume=True, mark_done=["receiver-install"]) == 0
+    assert "receiver-install" not in _keys_run(orchestrated.calls)
+    assert orchestrated.journal().completed["receiver-install"]["by_hand"] is True
+
+
+def test_step_one_half_written_resumes_with_mark_done_station(orchestrated):
+    """add-tos-station created the station, then failed on the cfg write."""
+    _fail_then_resume(orchestrated, fail_at=1)
+    del orchestrated.look.devices[("gnss_receiver", "4108674")]  # intake never ran
+    # plain resume: the marker is taken and step 1 is not journaled → refused
+    assert orchestrated.go(apply=True, resume=True) == 2
+    assert orchestrated.calls == []
+    assert orchestrated.go(apply=True, resume=True, mark_done=["station"]) == 0
+    assert orchestrated.state["clash_tos"][-1] is False
+    assert _keys_run(orchestrated.calls)[0] == "receiver-intake"
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"resume": False, "mark_done": ["sim"]},  # --mark-done needs --resume
+        {"resume": True, "mark_done": ["no-such-step"]},
+    ],
+)
+def test_mark_done_misuse_is_refused(orchestrated, kwargs):
+    _fail_then_resume(orchestrated)
+    assert orchestrated.go(apply=True, **kwargs) == 2
+    assert orchestrated.calls == []
+
+
+def test_a_second_fresh_run_is_refused_while_a_journal_exists(orchestrated, capsys):
+    _fail_then_resume(orchestrated)
+    assert orchestrated.go(apply=True) == 2
+    assert orchestrated.calls == []
+    err = capsys.readouterr().err
+    # refused by the journal guard itself, not only by the preflight's marker check
+    assert "a previous onboarding run of GRNV exists" in err and "--resume" in err
+
+
+def test_resume_without_a_journal_is_refused(orchestrated):
+    assert orchestrated.go(apply=True, resume=True) == 2
+    assert orchestrated.calls == []
+
+
+def test_resume_of_a_completed_run_does_nothing(orchestrated):
+    assert orchestrated.go(apply=True) == 0
+    orchestrated.calls.clear()
+    assert orchestrated.go(apply=True, resume=True) == 0
+    assert orchestrated.calls == []
+
+
+def test_resume_refuses_a_changed_date_start(orchestrated):
+    _fail_then_resume(orchestrated)
+    orchestrated.state["manifest"]["date_start"] = "2026-11-26T12:00:00"
+    assert orchestrated.go(apply=True, resume=True) == 2
+    assert orchestrated.calls == []
+
+
+# -- preflight wiring ----------------------------------------------------------
+
+
+@pytest.mark.parametrize("apply", [True, False])
+def test_preflight_error_writes_nothing(orchestrated, apply, capsys):
+    orchestrated.look.parents[100] = (777, "station", "VFLS")  # antenna elsewhere
+    assert orchestrated.go(apply=apply) == 2
+    assert orchestrated.calls == []
+    assert orchestrated.journal() is None
+    assert "installed at station VFLS" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("apply", [True, False])
+def test_unreadable_tos_fails_closed(orchestrated, apply):
+    orchestrated.look.fail = True
+    assert orchestrated.go(apply=apply) == 1
+    assert orchestrated.calls == []
+
+
+def test_skip_preflight_runs_without_tos_reads(orchestrated):
+    orchestrated.look.fail = True
+    assert orchestrated.go(apply=True, skip_preflight=True) == 0
+    assert len(orchestrated.calls) == len([s for s in _full_plan() if s.argv])
+
+
+def test_skip_preflight_is_refused_in_dry_run(orchestrated):
+    assert orchestrated.go(apply=False, skip_preflight=True) == 2
 
 
 def test_build_plan_skips_absent_sections():
@@ -638,3 +924,202 @@ def test_yang_notes_skips_without_coords():
     from receivers.cli.onboard_station import _yang_notes
 
     assert "skip" in _yang_notes({"lat": 65.9}, "GRVK")[0]
+
+
+# -- preflight checks (pure, against FakeLookup) --------------------------------
+
+
+def _preflight(look, *, serial="4108674", done=(), **overrides):
+    import copy
+
+    from receivers.cli.onboard_preflight import preflight
+
+    m = copy.deepcopy(FULL_MANIFEST)
+    for dotted, value in overrides.items():
+        section, _, key = dotted.partition("__")
+        if key:
+            m[section][key] = value
+        else:
+            m[section] = value
+    return [(f.level, f.text) for f in preflight(m, serial, set(done), look)]
+
+
+def _errors(findings):
+    return [t for lvl, t in findings if lvl == "error"]
+
+
+def test_preflight_clean_warehouse_has_no_findings():
+    assert _preflight(FakeLookup()) == []
+
+
+def test_preflight_refuses_a_taken_marker():
+    look = FakeLookup()
+    look.markers.add("GRNV")
+    assert "already exists in TOS" in _errors(_preflight(look))[0]
+
+
+def test_preflight_refuses_intake_of_a_receiver_already_in_tos():
+    look = FakeLookup()
+    look.devices[("gnss_receiver", "4108674")] = _entity(300)
+    assert "in_tos: true" in _errors(_preflight(look))[0]
+
+
+def test_preflight_wants_an_in_tos_receiver_to_exist():
+    errs = _errors(_preflight(FakeLookup(), receiver__in_tos=True))
+    assert "no gnss_receiver" in errs[0] and "fuzzy" in errs[0]
+
+
+@pytest.mark.parametrize(
+    "mutate, needle",
+    [
+        (lambda lk: lk.devices.pop(("antenna", "0015")), "no antenna"),
+        (lambda lk: lk.parents.update({100: (7, "station", "VFLS")}), "VFLS"),
+        (
+            lambda lk: lk.devices.update(
+                {("antenna", "0015"): _entity(100, model="TRM59800.00")}
+            ),
+            "manifest says 'SEPVC6150L'",
+        ),
+        (
+            lambda lk: lk.devices.update(
+                {
+                    ("antenna", "0015"): _entity(
+                        100, model="SEPVC6150L", antenna_reference_point="TOP"
+                    )
+                }
+            ),
+            "reference point",
+        ),
+        (lambda lk: lk.devices.pop(("radome", "A0390")), "no radome"),
+        (lambda lk: lk.parents.update({101: (7, "station", "VFLS")}), "radome"),
+        (
+            lambda lk: lk.devices.update(
+                {("radome", "A0390"): _entity(101, model="NONE")}
+            ),
+            "manifest says 'SCIS'",
+        ),
+    ],
+)
+def test_preflight_device_errors(mutate, needle):
+    look = FakeLookup()
+    mutate(look)
+    errs = _errors(_preflight(look))
+    assert len(errs) == 1 and needle in errs[0], errs
+
+
+def test_preflight_model_compare_ignores_case_and_spacing():
+    look = FakeLookup()
+    look.devices[("antenna", "0015")] = _entity(100, model=" sepvc6150l ")
+    assert _preflight(look) == []
+
+
+def test_preflight_skips_what_the_journal_already_wrote():
+    look = FakeLookup()
+    look.gps["GRNV"] = 500
+    look.names[500] = "Grenivík"
+    look.devices.clear()  # every device step is done: none may be looked up
+    done = {"station", "receiver-intake", "receiver-install", "antenna-install"}
+    done |= {"radome-install", "antenna-arp"}
+    assert _preflight(look, done=done) == []
+
+
+def test_preflight_resume_checks_the_station_is_ours():
+    look = FakeLookup()
+    assert "no GPS station" in _errors(_preflight(look, done={"station"}))[0]
+    look.gps["GRNV"] = 500
+    look.names[500] = "Grenivík-Hús"
+    assert "another station" in _errors(_preflight(look, done={"station"}))[0]
+
+
+def test_preflight_tolerates_a_device_already_at_this_station():
+    look = FakeLookup()
+    look.gps["GRNV"] = 500
+    look.names[500] = "Grenivík"
+    look.parents[100] = (500, "station", "GRNV")
+    findings = _preflight(look, done={"station"})
+    assert _errors(findings) == [] and "already installed" in findings[0][1]
+
+
+def test_tos_lookup_turns_read_failures_into_unavailable(monkeypatch):
+    from receivers.cli import onboard_preflight as pf
+
+    look = pf.TosLookup.__new__(pf.TosLookup)
+
+    class Boom:
+        def _request(self, *a, **k):
+            raise ConnectionError("no route to host")
+
+        def find_station_by_marker(self, *a, **k):
+            raise ConnectionError("no route to host")
+
+        def find_device_by_serial(self, *a, **k):
+            raise ConnectionError("no route to host")
+
+    look._w = Boom()
+    for call in (
+        lambda: look.marker_taken("GRNV"),
+        lambda: look.gps_station("GRNV"),
+        lambda: look.device("antenna", "0015"),
+        lambda: look.open_parent(1),
+        lambda: look.entity_name(1),
+    ):
+        with pytest.raises(pf.PreflightUnavailableError):
+            call()
+
+
+# -- journal ----------------------------------------------------------------------
+
+
+def test_journal_round_trips_atomically(tmp_path, monkeypatch):
+    from receivers.cli.onboard_journal import Journal
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    j = Journal("grnv", START, "4108674", [65.9, -18.1, 45.2])
+    j.mark_done("station", ["add-tos-station", "GRNV", "--no-dry-run"])
+    j.mark_failed("receiver-intake")
+    back = Journal.load("GRNV")
+    assert back == j
+    assert back.completed["station"]["argv"] == ["add-tos-station", "GRNV"]
+    assert [p.name for p in j.path.parent.iterdir()] == ["GRNV.json"]
+
+
+def test_journal_refuses_an_unknown_version(tmp_path, monkeypatch):
+    import json
+
+    from receivers.cli.onboard_journal import Journal, journal_path
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    path = journal_path("GRNV")
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"version": 99, "station_id": "GRNV"}))
+    with pytest.raises(ValueError, match="version 99"):
+        Journal.load("GRNV")
+
+
+def test_journal_drift_ignores_the_mode_flag_and_by_hand_steps(tmp_path, monkeypatch):
+    from receivers.cli.onboard_journal import Journal
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    j = Journal("GRNV", START)
+    j.mark_done("monument", ["add-monument", "--height", "1.2", "--no-dry-run"])
+    j.mark_done("sim", ["replace-sim"], by_hand=True)
+    assert j.drift("monument", ["add-monument", "--height", "1.2"]) is None
+    assert j.drift("monument", ["add-monument", "--height", "1.3"]) == [
+        "add-monument",
+        "--height",
+        "1.2",
+    ]
+    assert j.drift("sim", ["replace-sim", "--station", "X"]) is None
+    assert j.drift("antenna-install", ["move-device"]) is None
+
+
+def test_every_plan_step_has_a_stable_key():
+    from receivers.cli.onboard_station import STEP_KEYS
+
+    plan = _full_plan()
+    pf = _port_forward_step(
+        {**FULL_MANIFEST, "receiver": {"lan_ip": "192.168.1.5"}}, dry_run=False
+    )
+    keys = [s.key for s in plan] + [pf.key]
+    assert len(set(keys)) == len(keys)
+    assert set(keys) == set(STEP_KEYS.values())

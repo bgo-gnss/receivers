@@ -14,7 +14,9 @@ a brand-new station without an agent in the loop:
 
 Every step is an existing, deterministic ``receivers cfg`` verb; this module
 only supplies the ordering, the shared install date, the 4-char-code clash
-check, and the stop-on-failure / dry-run discipline. It does not reimplement
+check, a fail-closed read-only TOS preflight (:mod:`.onboard_preflight`), the
+resume journal (:mod:`.onboard_journal`), and the stop-on-failure / dry-run
+discipline. It does not reimplement
 any TOS write — it delegates through the real sub-parser so each verb keeps its
 own guards, defaults, and audit behaviour.
 
@@ -436,7 +438,7 @@ def _station_info_candidates() -> List[Path]:
     return candidates
 
 
-def clash_check(station_id: str) -> List[str]:
+def clash_check(station_id: str, *, include_tos: bool = True) -> List[str]:
     """Return a list of ``"<source>: <code> = <name>"`` clash descriptions.
 
     Checks three namespaces, in order of authoritativeness:
@@ -445,13 +447,17 @@ def clash_check(station_id: str) -> List[str]:
     2. TOS — the Icelandic station database (marker namespace, incl. non-GPS stations);
     3. the IGS global site-log directory — the worldwide 4-char / DOMES namespace.
 
+    ``include_tos=False`` skips (2): a resumed run's own station is in TOS by
+    then, and the fail-closed TOS preflight checks it instead.
+
     An empty list means no known collision was found. The TOS and IGS checks are
     network-backed and best-effort: an unreachable service degrades to an empty
     result rather than failing the check, so this must never be the ONLY guard
     (``tos station add`` still enforces marker uniqueness at write time).
     """
     hits: List[str] = _station_info_clash(station_id)
-    hits.extend(_tos_marker_clash(station_id))
+    if include_tos:
+        hits.extend(_tos_marker_clash(station_id))
     hits.extend(_igs_global_clash(station_id))
     return hits
 
@@ -661,6 +667,25 @@ def derive_start_time(
 # ---------------------------------------------------------------------------
 
 
+#: Step title → stable key. The key is what the resume journal records and what
+#: ``--mark-done`` takes, so it must never change for an existing step.
+STEP_KEYS = {
+    "port forwards (ensure)": "port-forwards",
+    "station + site + stations.cfg": "station",
+    "tectonic plate (site log §2)": "plate",
+    "receiver warehouse intake": "receiver-intake",
+    "receiver install": "receiver-install",
+    "antenna install": "antenna-install",
+    "radome install (site log §4)": "radome-install",
+    "antenna reference point (site log §4)": "antenna-arp",
+    "monument": "monument",
+    "monument foundation depth (site log §1)": "monument-depth",
+    "monument inscription (site log §1)": "monument-inscription",
+    "router (modem)": "modem",
+    "SIM": "sim",
+}
+
+
 class Step:
     """One onboarding step: a title and the argv that runs it (apply mode).
 
@@ -676,6 +701,8 @@ class Step:
         self.argv = argv
         self.note = note
         self.runner = runner
+        #: Stable journal / ``--mark-done`` name, from :data:`STEP_KEYS`.
+        self.key = STEP_KEYS[title]
 
     def command_line(self) -> str:
         prefix = "receivers cfg" if self.runner == "cfg" else "tosGPS station"
@@ -1185,10 +1212,28 @@ def _have_coords(m: Dict[str, Any]) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _tos_lookup() -> Any:
+    """The read-only TOS lookup the preflight and resume checks use."""
+    from .onboard_preflight import TosLookup
+
+    return TosLookup()
+
+
 def onboard_station(args: argparse.Namespace) -> int:
     """Run ``cfg onboard-station``. ``args`` comes from the registered parser."""
+    from .onboard_journal import Journal
+    from .onboard_preflight import (
+        INSTALL_STEPS,
+        PreflightUnavailableError,
+        already_installed,
+        preflight,
+    )
+
     dry_run = not args.no_dry_run
     want_json = bool(getattr(args, "json", False))
+    resume = bool(getattr(args, "resume", False))
+    mark_done: List[str] = list(getattr(args, "mark_done", None) or [])
+    skip_preflight = bool(getattr(args, "skip_preflight", False))
 
     def say(*parts: Any) -> None:
         if not want_json:
@@ -1205,9 +1250,53 @@ def onboard_station(args: argparse.Namespace) -> int:
         return 2
 
     sid = m["station_id"].upper()
+    if mark_done and not resume:
+        warn("❌ --mark-done only makes sense with --resume.")
+        return 2
+    if skip_preflight and dry_run:
+        warn("❌ --skip-preflight is for the real run; a dry-run IS the preflight.")
+        return 2
+
+    # ---- Journal: a previous run of this station -----------------------
+    try:
+        journal = Journal.load(sid)
+    except ValueError as exc:
+        warn(f"❌ {exc}")
+        return 2
+    if resume:
+        if journal is None:
+            warn(
+                f"❌ --resume: no onboarding journal for {sid} "
+                f"(looked for {Journal(sid, '').path})."
+            )
+            return 2
+        if journal.complete:
+            say(f"✅ onboarding of {sid} already completed — nothing to resume.")
+            return 0
+        if m.get("date_start") and m["date_start"] != journal.start:
+            warn(
+                f"❌ manifest date_start {m['date_start']} differs from the install "
+                f"instant the first run wrote ({journal.start}). The devices already "
+                "in TOS carry that instant; remove date_start or set it back."
+            )
+            return 2
+    elif journal is not None:
+        warn(
+            f"❌ a previous onboarding run of {sid} exists ({journal.path}). "
+            "Resume it with --resume, or — only if nothing it wrote is left in "
+            "TOS — delete the journal and start over."
+        )
+        return 2
+    station_written = (
+        resume
+        and journal is not None
+        and (journal.is_done("station") or "station" in mark_done)
+    )
 
     # ---- Clash check (before anything writes) ---------------------------
-    clashes = clash_check(sid)
+    # On resume the station is our own by now: the TOS marker check is left
+    # to the preflight, which verifies it is the manifest's station.
+    clashes = clash_check(sid, include_tos=not station_written)
     if clashes:
         warn(f"❌ 4-char code {sid} clashes with an existing GAMIT/IGS code:")
         for c in clashes:
@@ -1215,22 +1304,6 @@ def onboard_station(args: argparse.Namespace) -> int:
         warn("   Pick a different station_id. Nothing was written.")
         return 2
 
-    # ---- Port-forward pre-flight ---------------------------------------
-    # The receiver probe reaches the box through the router's forwarded
-    # control port, so in apply mode the forwards must exist first.
-    # ensure-port-forwards is additive-only (never edits existing rules), so
-    # it is safe to run whenever a router + receiver LAN IP are given.
-    pf_step = _port_forward_step(m, dry_run)
-    parser: Optional[argparse.ArgumentParser] = None
-    if not dry_run and pf_step:
-        parser = _build_cfg_parser()
-        say(f"\n{'─' * 60}\n[pre-flight] {pf_step.title}\n{'─' * 60}")
-        rc = _run_cfg_subverb(parser, pf_step.argv)
-        if rc != 0:
-            warn(f"❌ port-forward pre-flight failed with exit {rc} — stopping.")
-            return rc
-
-    # ---- Probe the receiver once ----------------------------------------
     rx = m.get("receiver") or {}
     rx_probe = rx.get("probe")
     rx_type = rx.get("type") or "PolaRX5"
@@ -1238,39 +1311,67 @@ def onboard_station(args: argparse.Namespace) -> int:
 
     serial: Optional[str] = None
     uptime_s: Optional[int] = None
-    identity = None
-    if rx_probe:
-        identity = _probe_identity(str(rx_probe), rx_port, rx_type)
-        if identity is None:
-            warn(
-                f"⚠️  receiver unreachable at {rx_probe}:{rx_port or 28784} — "
-                "cannot derive serial/uptime"
-            )
-            if not _have_coords(m):
-                warn(
-                    "   No surveyed coordinates either — cannot continue in a useful way."
-                )
-                return 1
-        else:
-            serial = identity.serial
-            say(
-                f"↳ receiver: serial={identity.serial} model={identity.model_raw} "
-                f"fw={identity.firmware_version}"
-            )
-            uptime_s = _uptime_seconds(str(rx_probe), int(rx_port or 28784))
-            if not _have_coords(m):
-                pos = _probe_position(str(rx_probe), int(rx_port or 28784))
-                if pos:
-                    m["lat"], m["lon"], m["height"] = pos
-                    say(
-                        f"↳ position (static): lat={pos[0]:.9f} "
-                        f"lon={pos[1]:.9f} height={pos[2]:.4f}"
-                    )
+    parser: Optional[argparse.ArgumentParser] = None
+    pf_step = _port_forward_step(m, dry_run)
 
-    # ---- Resolve the install instant ------------------------------------
-    start, provenance = derive_start_time(
-        m.get("date_start"), bool(m.get("date_from_uptime")), uptime_s
-    )
+    if resume and journal is not None:
+        # ---- Resume: reuse what the first run resolved ------------------
+        # Never re-probe or re-derive: uptime has moved on, and a different
+        # instant or position would split the TOS session the devices
+        # already in TOS opened.
+        serial = journal.serial or None
+        if not _have_coords(m) and journal.position:
+            m["lat"], m["lon"], m["height"] = journal.position
+        start, provenance = journal.start, f"resumed from {journal.path}"
+        pf_step = None  # additive-only, and the first run already ran it
+    else:
+        # ---- Port-forward pre-flight -----------------------------------
+        # The receiver probe reaches the box through the router's
+        # forwarded control port, so in apply mode the forwards must exist
+        # first. ensure-port-forwards is additive-only (never edits
+        # existing rules), so it is safe to run whenever a router +
+        # receiver LAN IP are given.
+        if not dry_run and pf_step:
+            parser = _build_cfg_parser()
+            say(f"\n{'─' * 60}\n[pre-flight] {pf_step.title}\n{'─' * 60}")
+            rc = _run_cfg_subverb(parser, pf_step.argv)
+            if rc != 0:
+                warn(f"❌ port-forward pre-flight failed with exit {rc} — stopping.")
+                return rc
+
+        # ---- Probe the receiver once -----------------------------------
+        if rx_probe:
+            identity = _probe_identity(str(rx_probe), rx_port, rx_type)
+            if identity is None:
+                warn(
+                    f"⚠️  receiver unreachable at {rx_probe}:{rx_port or 28784} — "
+                    "cannot derive serial/uptime"
+                )
+                if not _have_coords(m):
+                    warn(
+                        "   No surveyed coordinates either — cannot continue in a "
+                        "useful way."
+                    )
+                    return 1
+            else:
+                serial = identity.serial
+                say(
+                    f"↳ receiver: serial={identity.serial} model={identity.model_raw} "
+                    f"fw={identity.firmware_version}"
+                )
+                uptime_s = _uptime_seconds(str(rx_probe), int(rx_port or 28784))
+                if not _have_coords(m):
+                    pos = _probe_position(str(rx_probe), int(rx_port or 28784))
+                    if pos:
+                        m["lat"], m["lon"], m["height"] = pos
+                        say(
+                            f"↳ position (static): lat={pos[0]:.9f} "
+                            f"lon={pos[1]:.9f} height={pos[2]:.4f}"
+                        )
+
+        start, provenance = derive_start_time(
+            m.get("date_start"), bool(m.get("date_from_uptime")), uptime_s
+        )
     say(f"↳ install instant: {start}  ({provenance})")
 
     # ---- Warnings for things the manifest left out ----------------------
@@ -1299,6 +1400,64 @@ def onboard_station(args: argparse.Namespace) -> int:
     plan = build_plan(m, serial or "", start, dry_run)
     if dry_run and pf_step:
         plan = [pf_step] + plan
+    by_key = {s.key: s for s in plan}
+
+    unknown = [k for k in mark_done if k not in by_key or not by_key[k].argv]
+    if unknown:
+        runnable = ", ".join(s.key for s in plan if s.argv)
+        warn(f"❌ --mark-done: no such step in this plan: {', '.join(unknown)}")
+        warn(f"   steps: {runnable}")
+        return 2
+    done = set(journal.completed) if (resume and journal is not None) else set()
+    done.update(mark_done)
+
+    # A done step whose argv changed means the manifest was edited under a
+    # write that already happened — TOS no longer matches the manifest.
+    if resume and journal is not None:
+        drifted = [
+            (s, rec)
+            for s in plan
+            if s.argv and (rec := journal.drift(s.key, s.argv)) is not None
+        ]
+        if drifted:
+            warn("❌ the manifest changed under steps that are already in TOS:")
+            for s, rec in drifted:
+                warn(f"   {s.key}: ran   {' '.join(rec)}")
+                warn(f"   {' ' * len(s.key)}  now   {' '.join(s.argv)}")
+            warn(
+                "   Put those manifest values back (fix TOS by hand if the first "
+                "value was wrong), then resume."
+            )
+            return 2
+
+    # ---- TOS preflight (both modes, before step 1) ----------------------
+    # Fail-closed: an unreadable TOS stops the run. Step 1 cannot be undone,
+    # so the real run needs this more than the dry-run does.
+    if skip_preflight:
+        warn("⚠️  --skip-preflight: TOS inputs NOT verified before writing.")
+    else:
+        try:
+            findings = preflight(m, serial or "", done, _tos_lookup())
+        except PreflightUnavailableError as exc:
+            warn(f"❌ TOS preflight could not run: {exc}")
+            warn("   Nothing was written. Retry when TOS is reachable.")
+            return 1
+        errors = [f for f in findings if f.level == "error"]
+        # One stream for the whole block, so header and findings stay together.
+        out = warn if errors else say
+        out("\nTOS preflight:" + ("" if findings else " ok"))
+        for f in findings:
+            out(f"  {f}")
+        if errors:
+            warn(
+                f"   {len(errors)} preflight error(s) — "
+                + (
+                    "the real run would refuse."
+                    if dry_run
+                    else "nothing was written. Fix them and run again."
+                )
+            )
+            return 2
 
     say(
         f"\n{'Onboarding plan for ' + sid + ':' if dry_run else 'Executing onboarding for ' + sid + ':'}"
@@ -1306,12 +1465,13 @@ def onboard_station(args: argparse.Namespace) -> int:
     for i, step in enumerate(plan, 1):
         if not step.argv:
             say(f"  {i:2}. {step.title} — {step.note or 'SKIPPED'}")
-        else:
-            say(f"  {i:2}. {step.title}")
-            if step.note:
-                say(f"        {step.note}")
-            if dry_run:
-                say(f"        → {step.command_line()}")
+            continue
+        mark = "  [done]" if step.key in done else ""
+        say(f"  {i:2}. {step.title}{mark}")
+        if step.note:
+            say(f"        {step.note}")
+        if dry_run and step.key not in done:
+            say(f"        → {step.command_line()}")
 
     if dry_run:
         say(
@@ -1322,7 +1482,23 @@ def onboard_station(args: argparse.Namespace) -> int:
             say(f"   • {note}")
         return 0
 
-    # ---- Apply: run each step, stop on first failure --------------------
+    # ---- Apply: journal first, then each step, stop on first failure ----
+    if journal is None:
+        journal = Journal(
+            station_id=sid,
+            start=start,
+            serial=serial or "",
+            position=(
+                [float(m["lat"]), float(m["lon"]), float(m["height"])]
+                if _have_coords(m)
+                else None
+            ),
+        )
+        journal.save()
+    for key in mark_done:
+        journal.mark_done(key, by_key[key].argv, by_hand=True)
+    say(f"↳ journal: {journal.path}")
+
     if parser is None:
         parser = _build_cfg_parser()
     for i, step in enumerate(plan, 1):
@@ -1331,25 +1507,55 @@ def onboard_station(args: argparse.Namespace) -> int:
                 f"\n[{i}/{len(plan)}] {step.title} — skipped ({step.note or 'no input'})"
             )
             continue
+        if journal.is_done(step.key):
+            say(f"\n[{i}/{len(plan)}] {step.title} — done in an earlier run")
+            continue
+        # The step the last run died in may have half-written: a move-device
+        # can join the device and then fail on the vitjun. Re-running it would
+        # refuse ("already has an open child"), so detect the join instead.
+        if resume and step.key == journal.failed and step.key in INSTALL_STEPS:
+            try:
+                joined = already_installed(
+                    _tos_lookup(), sid, INSTALL_STEPS[step.key], _flag(step.argv)
+                )
+            except PreflightUnavailableError:
+                joined = None
+            if joined:
+                warn(
+                    f"\n⚠️  [{i}/{len(plan)}] {step.title}: the device is already "
+                    "joined to the station — the last run got that far. Marking it "
+                    "done; check its vitjun and install attributes by hand "
+                    f"(receivers cfg history {sid})."
+                )
+                journal.mark_done(step.key, step.argv)
+                continue
         say(f"\n{'─' * 60}\n[{i}/{len(plan)}] {step.title}\n{'─' * 60}")
         if step.runner == "tos":
             rc = _run_tos_station_verb(step.argv)
         else:
             rc = _run_cfg_subverb(parser, step.argv)
         if rc != 0:
+            journal.mark_failed(step.key)
             warn(f"❌ step {i} ({step.title}) failed with exit {rc} — stopping.")
-            # NOT re-runnable: step 1's land site cannot be deleted and the
-            # clash check now sees the station. Finish by hand from here.
             warn(
                 "   Steps before this one HAVE been written to TOS. Do not re-run "
-                "this manifest — fix the failure, then run the remaining steps "
-                "by hand:"
+                "this manifest from scratch. Fix the failure, then resume:"
+            )
+            warn(
+                f"     receivers cfg onboard-station --manifest {args.manifest} "
+                "--no-dry-run --resume"
+            )
+            warn(
+                f"   (journal: {journal.path}). If you finish a step by hand, add "
+                f"--mark-done {step.key}. The remaining commands, for reference:"
             )
             for later in plan[i - 1 :]:
-                if later.argv:
+                if later.argv and not journal.is_done(later.key):
                     warn(f"     {later.command_line()}")
             return rc
+        journal.mark_done(step.key, step.argv)
 
+    journal.mark_complete()
     say(
         f"\n✅ onboarding sequence complete for {sid}. Verify with: receivers cfg history {sid}"
     )
@@ -1357,3 +1563,11 @@ def onboard_station(args: argparse.Namespace) -> int:
     for note in _post_onboarding_notes(m, sid):
         say(f"   • {note}")
     return 0
+
+
+def _flag(argv: List[str], flag: str = "--serial") -> str:
+    """Value following ``flag`` in ``argv`` (``""`` when absent)."""
+    try:
+        return argv[argv.index(flag) + 1]
+    except (ValueError, IndexError):
+        return ""

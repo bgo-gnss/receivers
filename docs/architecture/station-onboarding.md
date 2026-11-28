@@ -248,12 +248,45 @@ pending Síminn's record of the MSISDN; the dead modem SMS subsystem had no USSD
 
 ## One-command greenfield: `cfg onboard-station`
 
-`receivers cfg onboard-station MANIFEST.yaml` runs steps 1–4 above from one
-manifest (`--example` prints a template). It delegates to the same verbs and
-is dry-run by default. **In dry-run it only prints the commands; it validates
-nothing against TOS.** If a step fails in `--no-dry-run`, the earlier steps
-are already in TOS and the run **cannot be resumed**. It prints the remaining
-commands to finish by hand.
+`receivers cfg onboard-station --manifest MANIFEST.yaml` runs steps 1–4 above
+from one manifest (`--help` prints a template). It delegates to the same verbs
+and is dry-run by default.
+
+**TOS preflight (both modes, before step 1).** Step 1 creates a land site that
+cannot be deleted, so the inputs every later step needs are checked first:
+the marker is free in TOS; the receiver serial is absent if it will be intaken,
+or present when `receiver.in_tos: true`; the antenna and radome exist under
+the right subtype, sit in a warehouse rather than at a station, and carry the
+manifest's `antenna.model` / `antenna.radome`; the antenna's reference point
+does not already hold a different value. The router is not checked
+(`replace-modem` creates or reuses the modem itself). A TOS read failure
+**fails the run** — it never counts as "no problems found". Dry-run prints the
+findings and exits 2 on any error; the real run refuses to start.
+`--skip-preflight` (real run only) is the escape hatch for TOS's fuzzy serial
+search missing a device that exists.
+
+**Resume.** The real run journals to
+`~/.cache/gps_receivers/onboard/<SID>.json` (`$XDG_CACHE_HOME`): the install
+instant, the probed serial, the position step 1 wrote, and each finished step
+with its argv. After a failure, fix the cause and run the same command with
+`--resume`. That reuses the journal's instant, serial and position (no
+re-probe — re-deriving from uptime would split the TOS session) and skips the
+finished steps.
+
+- A fresh run refuses while a journal exists; `--resume` refuses without one.
+- `--resume` refuses when the manifest changed under a finished step (the
+  recorded argv differs). Fixing the step that failed is allowed.
+- If the failed step was a `move-device` that joined the device and then died
+  (e.g. on the vitjun), resume sees the open join, marks it done and tells you
+  to check the vitjun/install attributes by hand.
+- `--mark-done KEY…` (with `--resume`) records steps you finished by hand. The
+  keys are `station`, `receiver-intake`, `receiver-install`, `antenna-install`,
+  `radome-install`, `monument`, `modem`, `sim`, `plate`, `antenna-arp`,
+  `monument-depth`, `monument-inscription`. The failure message names the one
+  that failed.
+- If step 1 itself fails after creating the station, the preflight refuses the
+  resume (marker taken): finish its stations.cfg section by hand, then
+  `--resume --mark-done station`.
 
 Keys that feed the IGS site log, so it does not publish defaults as fact. The
 attribute writes (plate, ARP, foundation depth, inscription) run **after**

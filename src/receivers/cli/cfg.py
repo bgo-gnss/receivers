@@ -5156,10 +5156,12 @@ def _add_onboard_station_parser(cfg_subparsers) -> None:
             "uptime / today), then run add-tos-station → add-receiver → "
             "move-device (receiver) → move-device (antenna) → add-monument → "
             "replace-modem → replace-sim in order, propagating the SAME date to "
-            "every device so the TOS session does not split. Dry-run by default "
-            "(probes + clash-check only); --no-dry-run executes the sequence and "
-            "stops at the first failure. Delegates to the existing cfg verbs — "
-            "no TOS write is reimplemented here."
+            "every device so the TOS session does not split. Both modes first run a "
+            "read-only TOS preflight (marker free, device serials present, in a "
+            "warehouse, right model) that fails closed. Dry-run by default; "
+            "--no-dry-run executes the sequence, journals each finished step and "
+            "stops at the first failure — continue it with --resume. Delegates "
+            "to the existing cfg verbs — no TOS write is reimplemented here."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="Manifest example:\n" + MANIFEST_EXAMPLE + "\n\n"
@@ -5178,6 +5180,26 @@ def _add_onboard_station_parser(cfg_subparsers) -> None:
         action="store_true",
         help="Execute the onboarding sequence; without this flag only the probe, "
         "clash-check and plan are printed (nothing written)",
+    )
+    ob.add_argument(
+        "--resume",
+        action="store_true",
+        help="Continue a run that stopped part-way, from its journal "
+        "(~/.cache/gps_receivers/onboard/<SID>.json): reuses its install "
+        "instant, serial and position, skips the steps it finished",
+    )
+    ob.add_argument(
+        "--mark-done",
+        nargs="+",
+        metavar="STEP",
+        help="With --resume: record these steps as finished by hand "
+        "(keys as printed by the failure message, e.g. antenna-install)",
+    )
+    ob.add_argument(
+        "--skip-preflight",
+        action="store_true",
+        help="Real run only: do not verify the TOS inputs before writing "
+        "(e.g. when TOS's fuzzy serial search misses a device that exists)",
     )
     ob.add_argument(
         "--json", action="store_true", help="Emit a structured JSON summary"
