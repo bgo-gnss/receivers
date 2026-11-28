@@ -390,6 +390,7 @@ def cmd_download(args) -> int:
                 )
                 total_errors += 1
                 continue
+
             def dest(dt, _sid=sid):
                 return archive_dir(data_prepath, _sid, dt, args.session)
 

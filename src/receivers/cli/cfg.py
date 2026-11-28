@@ -1659,7 +1659,9 @@ def _parse_since(spec: str) -> datetime:
         delta = (
             timedelta(days=n)
             if unit == "d"
-            else timedelta(hours=n) if unit == "h" else timedelta(minutes=n)
+            else timedelta(hours=n)
+            if unit == "h"
+            else timedelta(minutes=n)
         )
         return datetime.now(UTC) - delta
     try:
@@ -5100,6 +5102,61 @@ and every RINEX header comes out incomplete.
     )
     ats.set_defaults(func=cmd_cfg_add_tos_station)
 
+
+def cmd_cfg_onboard_station(args) -> int:
+    """``cfg onboard-station`` — manifest-driven greenfield station onboarding.
+
+    Thin wrapper: the whole orchestrator lives in
+    :mod:`receivers.cli.onboard_station` so it can be imported and tested
+    without pulling the full 9k-line cfg module into scope.
+    """
+    from .onboard_station import onboard_station
+
+    return onboard_station(args)
+
+
+def _add_onboard_station_parser(cfg_subparsers) -> None:
+    """Register ``receivers cfg onboard-station``."""
+    from .onboard_station import MANIFEST_EXAMPLE
+
+    ob = cfg_subparsers.add_parser(
+        "onboard-station",
+        help="Greenfield onboarding: manifest-driven station + devices + telemetry",
+        description=(
+            "Collapse the full greenfield onboarding sequence into one command: "
+            "probe the receiver once, clash-check the 4-char code against the "
+            "GAMIT station.info, derive the install date (manifest / receiver "
+            "uptime / today), then run add-tos-station → add-receiver → "
+            "move-device (receiver) → move-device (antenna) → add-monument → "
+            "replace-modem → replace-sim in order, propagating the SAME date to "
+            "every device so the TOS session does not split. Dry-run by default "
+            "(probes + clash-check only); --no-dry-run executes the sequence and "
+            "stops at the first failure. Delegates to the existing cfg verbs — "
+            "no TOS write is reimplemented here."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Manifest example:\n" + MANIFEST_EXAMPLE + "\n\n"
+        "The only human inputs are the 4-char code + name, surveyed coordinates "
+        "(optional), the monument height, and the warehouse antenna serial. "
+        "Everything else is probed.",
+    )
+    ob.add_argument(
+        "--manifest",
+        required=True,
+        metavar="FILE",
+        help="YAML onboarding manifest (see epilog for the schema)",
+    )
+    ob.add_argument(
+        "--no-dry-run",
+        action="store_true",
+        help="Execute the onboarding sequence; without this flag only the probe, "
+        "clash-check and plan are printed (nothing written)",
+    )
+    ob.add_argument(
+        "--json", action="store_true", help="Emit a structured JSON summary"
+    )
+    ob.set_defaults(func=cmd_cfg_onboard_station)
+
     # ------------------------------------------------------------------
     # add-receiver — warehouse intake via tostools.device (step 6)
     # ------------------------------------------------------------------
@@ -8077,6 +8134,7 @@ def create_cfg_parser(subparsers) -> None:
     _add_history_parser(cfg_subparsers)
     _add_extract_parser(cfg_subparsers)
     _add_add_tos_station_parser(cfg_subparsers)
+    _add_onboard_station_parser(cfg_subparsers)
     _add_add_receiver_parser(cfg_subparsers)
     _add_add_antenna_parser(cfg_subparsers)
     _add_add_monument_parser(cfg_subparsers)
@@ -8741,8 +8799,7 @@ def _discover_phone(args, *, dry_run: bool) -> Optional[str]:
 
     station = args.station
     body = (
-        f"{station} SIM number check ({_normalise_date_arg(args.date) or 'now'})"
-        f"{token}"
+        f"{station} SIM number check ({_normalise_date_arg(args.date) or 'now'}){token}"
     )
     mode = "[DRY-RUN] would send" if dry_run else "sending"
     print(
