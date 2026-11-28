@@ -151,7 +151,19 @@ dependencies = [
     #   * `scripts/export_station_equipment.py` un-broken (F1 collateral).
     # Verified cross-package before bumping: receivers 3383 passed / 0 failed
     # against this SHA via the editable mamba env.
-    "tostools @ git+https://github.com/bgo-gnss/tostools@2497eba",
+    # @52fccd1 (2026-11-28) — site-log fixes for IGS/M3G output:
+    #   * §1 "Fault zones nearby" renders the TOS boolean as YES/NO (was
+    #     TRUE/FALSE for 100 of 118 GPS stations).
+    #   * §4 publishes a real radome serial; a TOS placeholder
+    #     (radome-<SID>-<date>) stays blank. Changes ISAK only (A0433).
+    #   * renders the TOS codes created 2026-11-28: marker_description,
+    #     elevation_cutoff, cable_type, fracture_spacing — and cable_length,
+    #     which the renderer had been reading under a non-existent code.
+    #   * catalog: the four new codes (`tos audit attribute-catalog` CLEAN).
+    # Verified cross-package before bumping: receivers 4670 passed / 1 failed
+    # (test_transaction_audit — truncation_scan.py:166, pre-existing at
+    # 0b48147) against this SHA via the editable mamba env.
+    "tostools @ git+https://github.com/bgo-gnss/tostools@52fccd1",
     # gps_parser main @257a2ee: passive-station schema (2c5b428) + canonical
     # module-level parse_station_role (257a2ee) — the API config_utils imports.
     "gps-parser @ git+https://github.com/bgo-gnss/gps_parser@257a2ee",
