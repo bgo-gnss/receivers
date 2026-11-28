@@ -122,6 +122,7 @@ FULL_MANIFEST = {
         "bedrock_type": "igneous",
         "bedrock_condition": "jointed",
         "near_fault_zones": "false",
+        "fracture_spacing": "51-200 cm",
     },
     "receiver": {"probe": "10.4.1.250", "type": "PolaRx5"},
     "antenna": {
@@ -132,12 +133,15 @@ FULL_MANIFEST = {
         "antenna_height": 0.0083,
         "azimuth": 2.5,
         "reference_point": "BPA",
+        "cable_type": "LMR400",
+        "cable_length": 30.0,
     },
     "monument": {
         "height": 1.2,
         "model": "GPS stál-fjórfótur",
         "foundation_depth": 1.5,
         "inscription": "IMO GRNV",
+        "marker_description": "BRASS NAIL",
     },
     "router": {"probe": "10.4.1.250"},
 }
@@ -147,7 +151,9 @@ START = "2026-11-25T12:00:00"
 def _full_plan(dry_run: bool = False):
     import copy
 
-    return build_plan(copy.deepcopy(FULL_MANIFEST), "4108674", START, dry_run)
+    return build_plan(
+        copy.deepcopy(FULL_MANIFEST), "4108674", START, dry_run, elevation_cutoff=0.0
+    )
 
 
 def _flag(argv, flag):
@@ -166,9 +172,14 @@ def test_build_plan_full_sequence():
         "router (modem)",
         "SIM",
         "tectonic plate (site log §2)",
+        "fracture spacing (site log §1)",
+        "receiver elevation cutoff (site log §3)",
         "antenna reference point (site log §4)",
+        "antenna cable type (site log §4)",
+        "antenna cable length (site log §4)",
         "monument foundation depth (site log §1)",
         "monument inscription (site log §1)",
+        "monument marker description (site log §1)",
     ]
     # Every write-capable step commits in apply mode.
     for step in plan:
@@ -460,6 +471,8 @@ def orchestrated(tmp_path, monkeypatch):
         "clash_tos": [],
         "fail_at": None,
         "uptime": None,
+        "cutoff": 0.0,
+        "cutoff_probes": 0,
         "manifest": manifest,
     }
     look = FakeLookup()
@@ -486,6 +499,12 @@ def orchestrated(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(mod, "_uptime_seconds", lambda *a: state["uptime"])
     monkeypatch.setattr(mod, "_probe_position", lambda *a: None)
+
+    def cutoff(*a):
+        state["cutoff_probes"] += 1
+        return state["cutoff"]
+
+    monkeypatch.setattr(mod, "_probe_elevation_cutoff", cutoff)
     monkeypatch.setattr(mod, "_run_cfg_subverb", run("cfg"))
     monkeypatch.setattr(mod, "_run_tos_station_verb", run("tos"))
     monkeypatch.setattr(mod, "_tos_lookup", lambda: look)
@@ -1012,7 +1031,7 @@ def test_preflight_wants_an_in_tos_receiver_to_exist():
                     )
                 }
             ),
-            "reference point",
+            "antenna_reference_point",
         ),
         (lambda lk: lk.devices.pop(("radome", "A0390")), "no radome"),
         (lambda lk: lk.parents.update({101: (7, "station", "VFLS")}), "radome"),
@@ -1214,3 +1233,111 @@ def test_every_plan_step_has_a_stable_key():
     keys = [s.key for s in plan] + [pf.key]
     assert len(set(keys)) == len(keys)
     assert set(keys) == set(STEP_KEYS.values())
+
+
+# -- site-log fields backed by the TOS codes created 2026-11-28 ------------------
+
+
+@pytest.mark.parametrize(
+    "reply, expected",
+    [
+        (
+            "$R: getElevationMask\r\n  ElevationMask, Tracking, 0\r\n"
+            "  ElevationMask, PVT, 0\r\nIP14>",
+            0.0,
+        ),  # ELDC, verbatim
+        ("  ElevationMask, PVT, 10\n  ElevationMask, Tracking, 5\n", 5.0),
+        ("$R? getElevationMask: Not authorized!", None),
+        ("", None),
+    ],
+)
+def test_parse_elevation_mask_reads_the_tracking_line(reply, expected):
+    from receivers.cli.onboard_station import parse_elevation_mask
+
+    assert parse_elevation_mask(reply) == expected
+
+
+def _cutoff_value(calls):
+    for _, argv in calls:
+        if "elevation_cutoff" in argv:
+            return argv[argv.index("--value") + 1]
+    return None
+
+
+def test_the_probed_cutoff_is_written_and_journaled(orchestrated):
+    orchestrated.state["cutoff"] = 5.0
+    assert orchestrated.go(apply=True) == 0
+    assert _cutoff_value(orchestrated.calls) == "5.0"
+    assert orchestrated.journal().elevation_cutoff == 5.0
+
+
+def test_a_manifest_cutoff_wins_and_skips_the_probe(orchestrated):
+    orchestrated.state["manifest"]["receiver"]["elevation_cutoff"] = 10
+    assert orchestrated.go(apply=True) == 0
+    assert _cutoff_value(orchestrated.calls) == "10.0"
+    assert orchestrated.state["cutoff_probes"] == 0
+
+
+def test_an_unreadable_cutoff_writes_nothing_and_says_so(orchestrated, capsys):
+    orchestrated.state["cutoff"] = None
+    assert orchestrated.go(apply=True) == 0
+    assert _cutoff_value(orchestrated.calls) is None
+    assert "0 deg default" in capsys.readouterr().err
+
+
+def test_a_non_septentrio_receiver_is_not_asked(orchestrated):
+    orchestrated.state["manifest"]["receiver"]["type"] = "NetR9"
+    assert orchestrated.go(apply=True) == 0
+    assert orchestrated.state["cutoff_probes"] == 0
+    assert _cutoff_value(orchestrated.calls) is None
+
+
+def test_resume_reuses_the_journaled_cutoff(orchestrated):
+    orchestrated.state["cutoff"] = 5.0
+    _fail_then_resume(orchestrated)
+    orchestrated.state["cutoff"] = 15.0  # a re-probe would differ
+    probes = orchestrated.state["cutoff_probes"]
+    assert orchestrated.go(apply=True, resume=True) == 0
+    assert orchestrated.state["cutoff_probes"] == probes
+    assert _cutoff_value(orchestrated.calls) == "5.0"
+
+
+@pytest.mark.parametrize(
+    "value, ok", [("51-200 cm", True), ("Over  200 CM", True), ("2 m", False)]
+)
+def test_fracture_spacing_is_the_tos_enum(tmp_path, value, ok):
+    path = _write_manifest(
+        tmp_path,
+        f"station_id: GRNV\nname: Grenivík\ngeology:\n  fracture_spacing: {value}\n",
+    )
+    if ok:
+        m = load_manifest(path)
+        assert m["geology"]["fracture_spacing"] == " ".join(value.split()).lower()
+    else:
+        with pytest.raises(ValueError, match="fracture_spacing"):
+            load_manifest(path)
+
+
+def test_fracture_spacing_is_not_called_a_catalog_default(orchestrated, capsys):
+    orchestrated.state["manifest"]["geology"].pop("fracture_spacing")
+    assert orchestrated.go(apply=False) == 0
+    assert "geology." not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "code, have",
+    [("cable_type", "RG214"), ("cable_length", "10")],
+)
+def test_preflight_catches_a_cable_value_already_different(code, have):
+    look = FakeLookup()
+    look.devices[("antenna", "0015")] = _entity(100, model="SEPVC6150L", **{code: have})
+    errs = _errors(_preflight(look))
+    assert len(errs) == 1 and code in errs[0]
+
+
+def test_preflight_compares_cable_length_as_a_number():
+    look = FakeLookup()
+    look.devices[("antenna", "0015")] = _entity(
+        100, model="SEPVC6150L", cable_length="30"
+    )
+    assert _preflight(look) == []

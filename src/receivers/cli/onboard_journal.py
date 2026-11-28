@@ -61,6 +61,8 @@ class Journal:
     start: str
     serial: str = ""
     position: Optional[List[float]] = None
+    #: Probed receiver tracking mask (deg); None = not probed.
+    elevation_cutoff: Optional[float] = None
     #: step key → {"argv": [...], "at": iso, "by_hand": bool}
     completed: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     failed: Optional[str] = None

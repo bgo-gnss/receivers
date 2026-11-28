@@ -180,6 +180,22 @@ _FUZZY = (
 )
 
 
+#: Antenna attributes the plan writes last: (manifest key, TOS code, step key).
+_ANTENNA_ATTRS = (
+    ("reference_point", "antenna_reference_point", "antenna-arp"),
+    ("cable_type", "cable_type", "antenna-cable-type"),
+    ("cable_length", "cable_length", "antenna-cable-length"),
+)
+
+
+def _same(have: Any, want: Any) -> bool:
+    """Equal as numbers when both parse, else case/space-insensitive text."""
+    try:
+        return float(have) == float(want)
+    except (TypeError, ValueError):
+        return _norm(have) == _norm(want)
+
+
 def _check_warehoused(
     look: Lookup,
     *,
@@ -325,17 +341,21 @@ def preflight(
             station_eid=station_eid,
             out=out,
         )
-        arp = ant.get("reference_point")
-        if dev is not None and arp and "antenna-arp" not in done:
-            have = attr(dev, "antenna_reference_point")
-            if have and _norm(have) != _norm(arp):
+        # The antenna attribute writes run LAST, after every join; set-attr
+        # refuses a value that differs from one already recorded, so find
+        # that now instead.
+        for key, code, step in _ANTENNA_ATTRS:
+            want = ant.get(key)
+            if dev is None or want in (None, "") or step in done:
+                continue
+            have = attr(dev, code)
+            if have and not _same(have, want):
                 out.append(
                     Finding(
                         "error",
-                        f"antenna {ant['serial']!r} already has reference point "
-                        f"{have!r}, manifest says {arp!r} — the ARP write would "
-                        "refuse as the LAST step, after every device is joined. "
-                        "Fix one of them now",
+                        f"antenna {ant['serial']!r} already has {code} {have!r}, "
+                        f"manifest says {want!r} — that write would refuse as the "
+                        "LAST step, after every device is joined. Fix one of them now",
                     )
                 )
     radome = (ant.get("radome") or "").strip()

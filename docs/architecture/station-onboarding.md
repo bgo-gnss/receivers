@@ -307,13 +307,23 @@ every device is joined, so a refused write cannot leave hardware un-joined:
 | `monument.foundation_depth`, `monument.inscription` | monument (via `set-attr`) | §1 |
 | `antenna.radome` + `antenna.radome_serial` | radome joined by its own `move-device` | §4. The antenna move always passes `--no-radome` |
 | `antenna.azimuth`, `antenna.reference_point` | antenna | §4 alignment, ARP |
+| `antenna.cable_type`, `antenna.cable_length` | antenna `cable_type` / `cable_length` (via `set-attr`) | §4 cable type / length |
+| `monument.marker_description` | monument `marker_description` (via `set-attr`) | §1 marker description |
+| `geology.fracture_spacing` (1-10 cm\|11-50 cm\|51-200 cm\|over 200 cm) | station `fracture_spacing` (via `tosGPS station set`) | §1. If omitted, the hint text stays |
+| `receiver.elevation_cutoff`, else read from a PolaRx5 (`getElevationMask`, Tracking line; journaled for resume) | receiver `elevation_cutoff` (via `set-attr`) | §3. If neither, nothing is written and §3 says `0 deg` |
 
 - **There is no DOMES key.** A new station has no IERS DOMES number, so
   §1 and the RINEX `MARKER NUMBER` stay blank (`domes_or_skip`). Once IERS
   assigns one, run `cfg sync-from-tos --only rinex_marker_number`.
-- **TOS has no attribute** for §1 marker description and fracture spacing, or
-  for §3 elevation cutoff and §4 cable type/length. These always render as
-  template placeholders.
+- `marker_description`, `elevation_cutoff`, `cable_type` and
+  `fracture_spacing` were created in TOS on 2026-11-28 (`/admin_attribute_rows`
+  ids 192–195); `cable_length` (137) already existed. They render once tostools
+  `feat/sitelog-new-tos-attributes` is merged. Only a probed or manifest cutoff
+  is written — an unprobed receiver (Trimble/Leica) gets nothing, not a
+  stored 0.
+- **Radome serial:** §4 publishes the real serial and leaves the field blank
+  for a TOS placeholder (`radome-<SID>-<date>`) — tostools
+  `fix/sitelog-radome-serial`.
 - **Quote serials.** Unquoted `serial: 0015` is octal 13 to YAML, so the
   manifest refuses it.
 

@@ -63,7 +63,14 @@ TOP_LEVEL_KEYS = (
     "station_plate",
     "geology",
 )
-RECEIVER_KEYS = ("probe", "type", "control_port", "lan_ip", "in_tos")
+RECEIVER_KEYS = (
+    "probe",
+    "type",
+    "control_port",
+    "lan_ip",
+    "in_tos",
+    "elevation_cutoff",
+)
 ANTENNA_KEYS = (
     "serial",
     "model",
@@ -72,19 +79,31 @@ ANTENNA_KEYS = (
     "antenna_height",
     "azimuth",
     "reference_point",
+    "cable_type",
+    "cable_length",
 )
-MONUMENT_KEYS = ("height", "model", "serial", "foundation_depth", "inscription")
+MONUMENT_KEYS = (
+    "height",
+    "model",
+    "serial",
+    "foundation_depth",
+    "inscription",
+    "marker_description",
+)
 ROUTER_KEYS = ("probe", "discover_phone_via")
 GEOLOGY_KEYS = (
     "characteristic",
     "bedrock_type",
     "bedrock_condition",
     "near_fault_zones",
+    "fracture_spacing",
 )
 
 #: Allowed values, from the TOS attribute descriptions (/admin_attribute_rows).
 BEDROCK_TYPES = ("igneous", "metamorphic", "sedimentary")
 BEDROCK_CONDITIONS = ("fresh", "jointed", "weathered")
+#: TOS ``fracture_spacing`` enum (id 195) = the IGS site-log §1 vocabulary.
+FRACTURE_SPACINGS = ("1-10 cm", "11-50 cm", "51-200 cm", "over 200 cm")
 
 #: Manifest plate code → TOS ``tectonic_plate`` value. These are the exact
 #: strings the site-log renderer maps to "NORTH AMERICAN" / "EURASIAN"; any
@@ -106,9 +125,12 @@ _STRING_FIELDS: Tuple[Tuple[Optional[str], str], ...] = (
     ("antenna", "radome"),
     ("antenna", "radome_serial"),
     ("antenna", "reference_point"),
+    ("antenna", "cable_type"),
     ("monument", "model"),
     ("monument", "serial"),
     ("monument", "inscription"),
+    ("monument", "marker_description"),
+    ("geology", "fracture_spacing"),
     ("geology", "characteristic"),
     ("geology", "bedrock_type"),
     ("geology", "bedrock_condition"),
@@ -121,6 +143,8 @@ _FLOAT_FIELDS: Tuple[Tuple[Optional[str], str], ...] = (
     (None, "height"),
     ("antenna", "antenna_height"),
     ("antenna", "azimuth"),
+    ("antenna", "cable_length"),
+    ("receiver", "elevation_cutoff"),
     ("monument", "height"),
     ("monument", "foundation_depth"),
 )
@@ -149,6 +173,7 @@ receiver:
   control_port: 28784     # optional (default)
   lan_ip: 192.168.100.60  # receiver LAN IP behind the router (port-forward dest)
   # in_tos: true          # receiver already bench-registered in the warehouse → skip add-receiver
+  # elevation_cutoff: 0   # site log §3; default = read from a PolaRx5 (getElevationMask)
 
 # port_forwards: [control, ftp, http]   # optional; default is all three (assumed if absent)
 
@@ -160,12 +185,15 @@ antenna:
   antenna_height: 0.0083  # ARP height (optional; 0.0 if omitted)
   # azimuth: 0.0          # site log §4 alignment from true N (default 0.0)
   # reference_point: BPA  # site log §4 ARP, only if warehouse intake did not set it
+  # cable_type: LMR400    # site log §4 antenna cable (vendor & type)
+  # cable_length: 30      # site log §4 antenna cable length (m)
 
 monument:
   height: 1.20            # mark -> monument top (omit to skip the monument step with a warning)
   model: GPS stál-fjórfótur   # e.g. 'GPS stál-fjórfótur' (steel quadripod)
   # foundation_depth: 1.5     # site log §1 foundation depth (m)
   # inscription: "IMO GRNV"   # site log §1 marker inscription
+  # marker_description: BRASS NAIL  # site log §1 (CHISELLED CROSS / DIVOT / BRASS NAIL …)
 
 router:
   probe: 10.4.1.250       # router IP for RutOS probe (modem + SIM); omit to skip
@@ -184,6 +212,7 @@ router:
 #   bedrock_type: igneous          # igneous | metamorphic | sedimentary
 #   bedrock_condition: jointed     # fresh | jointed | weathered
 #   near_fault_zones: true         # true | false
+#   fracture_spacing: 51-200 cm    # 1-10 cm | 11-50 cm | 51-200 cm | over 200 cm
 
 # No IERS DOMES key: a new station has none. MARKER NUMBER / site-log §1
 # stay blank until IERS assigns one (then `cfg sync-from-tos --only
@@ -389,6 +418,24 @@ def _site_log_errors(data: Dict[str, Any]) -> List[str]:
             )
         else:
             geo[key] = value.strip().lower()
+
+    fs = geo.get("fracture_spacing")
+    if fs is not None:
+        norm = " ".join(fs.split()).lower()
+        if norm not in FRACTURE_SPACINGS:
+            errors.append(
+                "geology.fracture_spacing must be one of "
+                + ", ".join(repr(v) for v in FRACTURE_SPACINGS)
+                + f", got {fs!r}"
+            )
+        else:
+            geo["fracture_spacing"] = norm
+
+    cutoff = (data.get("receiver") or {}).get("elevation_cutoff")
+    if cutoff is not None and not -90.0 <= float(cutoff) <= 90.0:
+        errors.append(
+            f"receiver.elevation_cutoff must be -90..90 degrees, got {cutoff}"
+        )
 
     nfz = geo.get("near_fault_zones")
     if nfz is not None:
@@ -603,6 +650,51 @@ def _uptime_seconds(host: str, port: int) -> Optional[int]:
     return None
 
 
+def _probe_elevation_cutoff(host: str, port: int) -> Optional[float]:
+    """PolaRx5 tracking elevation mask (deg) via ``getElevationMask``. Never raises.
+
+    The reply carries a ``Tracking`` and a ``PVT`` line; IGS site log §3 asks
+    for "the tracking cutoff as set in the receiver", so only ``Tracking`` is
+    read. ``None`` when the receiver cannot be asked — nothing is then written
+    and the renderer publishes its 0 deg default.
+    """
+    try:
+        from ..config.receivers_config import get_receivers_config
+        from ..septentrio.tcp_client import PolaRX5TCPClient
+
+        cfg = get_receivers_config().get_receiver_config("polarx5")
+        client = PolaRX5TCPClient(
+            host,
+            "ONBOARD",
+            port,
+            timeout=8,
+            username=cfg.get("tcp_username"),
+            password=cfg.get("tcp_password"),
+            firmware_version="5.7.0",
+        )
+        if not client.connect():
+            return None
+        try:
+            resp = client.send_command("getElevationMask", wait_time=0.8)
+        finally:
+            client.disconnect()
+        return parse_elevation_mask(resp)
+    except Exception:  # noqa: BLE001 — optional, the renderer defaults to 0
+        return None
+
+
+def parse_elevation_mask(resp: str) -> Optional[float]:
+    """``ElevationMask, Tracking, 5`` → 5.0 (``None`` when absent)."""
+    for line in (resp or "").splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) >= 3 and parts[0] == "ElevationMask" and parts[1] == "Tracking":
+            try:
+                return float(parts[2])
+            except ValueError:
+                return None
+    return None
+
+
 def _probe_position(host: str, port: int) -> Optional[Tuple[float, float, float]]:
     """Receiver static position (lat, lon, height) via ``getStaticPosGeodetic``.
 
@@ -681,6 +773,11 @@ STEP_KEYS = {
     "monument": "monument",
     "monument foundation depth (site log §1)": "monument-depth",
     "monument inscription (site log §1)": "monument-inscription",
+    "monument marker description (site log §1)": "monument-marker",
+    "fracture spacing (site log §1)": "fracture-spacing",
+    "receiver elevation cutoff (site log §3)": "receiver-cutoff",
+    "antenna cable type (site log §4)": "antenna-cable-type",
+    "antenna cable length (site log §4)": "antenna-cable-length",
     "router (modem)": "modem",
     "SIM": "sim",
 }
@@ -737,8 +834,18 @@ def _set_attr_step(
     )
 
 
-def build_plan(m: Dict[str, Any], serial: str, start: str, dry_run: bool) -> List[Step]:
-    """Build the ordered step list from the manifest + probed serial."""
+def build_plan(
+    m: Dict[str, Any],
+    serial: str,
+    start: str,
+    dry_run: bool,
+    elevation_cutoff: Optional[float] = None,
+) -> List[Step]:
+    """Build the ordered step list from the manifest + probed serial.
+
+    ``elevation_cutoff`` is the PROBED tracking mask; ``receiver.
+    elevation_cutoff`` in the manifest overrides it.
+    """
     sid = m["station_id"].upper()
     rx = m.get("receiver") or {}
     rx_probe = rx.get("probe")
@@ -814,6 +921,17 @@ def build_plan(m: Dict[str, Any], serial: str, start: str, dry_run: bool) -> Lis
                 "skipped: station_plate missing — site log §2 will say UNKNOWN",
             )
         )
+    # Fracture spacing (site log §1): a station attribute `tos station add`
+    # has no flag for, so it goes the same way as the plate.
+    fracture = (m.get("geology") or {}).get("fracture_spacing")
+    if fracture:
+        attrs.append(
+            Step(
+                "fracture spacing (site log §1)",
+                ["set", sid, "fracture_spacing", fracture] + no_dry,
+                runner="tos",
+            )
+        )
 
     # 2. Receiver warehouse intake (skip when the box is already in TOS, e.g.
     #    a bench-intake spare — ``in_tos: true``).
@@ -858,6 +976,20 @@ def build_plan(m: Dict[str, Any], serial: str, start: str, dry_run: bool) -> Lis
             participants,
         ] + no_dry
         steps.append(Step("receiver install", argv))
+        cutoff = rx.get("elevation_cutoff")
+        if cutoff is None:
+            cutoff = elevation_cutoff
+        if cutoff is not None:
+            attrs.append(
+                _set_attr_step(
+                    sid,
+                    "gnss_receiver",
+                    "elevation_cutoff",
+                    float(cutoff),
+                    "receiver elevation cutoff (site log §3)",
+                    no_dry,
+                )
+            )
     else:
         steps.append(Step("receiver install", [], "skipped: no probed serial"))
 
@@ -922,6 +1054,14 @@ def build_plan(m: Dict[str, Any], serial: str, start: str, dry_run: bool) -> Lis
                     no_dry,
                 )
             )
+        for key, code, title in (
+            ("cable_type", "cable_type", "antenna cable type (site log §4)"),
+            ("cable_length", "cable_length", "antenna cable length (site log §4)"),
+        ):
+            if ant.get(key) not in (None, ""):
+                attrs.append(
+                    _set_attr_step(sid, "antenna", code, ant[key], title, no_dry)
+                )
     else:
         steps.append(Step("antenna install", [], "skipped: antenna.serial missing"))
 
@@ -961,6 +1101,17 @@ def build_plan(m: Dict[str, Any], serial: str, start: str, dry_run: bool) -> Lis
                     "inscription",
                     mon["inscription"],
                     "monument inscription (site log §1)",
+                    no_dry,
+                )
+            )
+        if mon.get("marker_description"):
+            attrs.append(
+                _set_attr_step(
+                    sid,
+                    "monument",
+                    "marker_description",
+                    mon["marker_description"],
+                    "monument marker description (site log §1)",
                     no_dry,
                 )
             )
@@ -1311,6 +1462,7 @@ def onboard_station(args: argparse.Namespace) -> int:
 
     serial: Optional[str] = None
     uptime_s: Optional[int] = None
+    cutoff: Optional[float] = None
     parser: Optional[argparse.ArgumentParser] = None
     pf_step = _port_forward_step(m, dry_run)
 
@@ -1320,6 +1472,7 @@ def onboard_station(args: argparse.Namespace) -> int:
         # instant or position would split the TOS session the devices
         # already in TOS opened.
         serial = journal.serial or None
+        cutoff = journal.elevation_cutoff
         if not _have_coords(m) and journal.position:
             m["lat"], m["lon"], m["height"] = journal.position
         start, provenance = journal.start, f"resumed from {journal.path}"
@@ -1360,6 +1513,14 @@ def onboard_station(args: argparse.Namespace) -> int:
                     f"fw={identity.firmware_version}"
                 )
                 uptime_s = _uptime_seconds(str(rx_probe), int(rx_port or 28784))
+                if rx.get("elevation_cutoff") is None and rx_type.lower().startswith(
+                    "polarx"
+                ):
+                    cutoff = _probe_elevation_cutoff(
+                        str(rx_probe), int(rx_port or 28784)
+                    )
+                    if cutoff is not None:
+                        say(f"↳ elevation cutoff (tracking): {cutoff:g} deg")
                 if not _have_coords(m):
                     pos = _probe_position(str(rx_probe), int(rx_port or 28784))
                     if pos:
@@ -1386,7 +1547,10 @@ def onboard_station(args: argparse.Namespace) -> int:
             "⚠️  no surveyed coordinates — using receiver PVT fix (metre-level, provisional)"
         )
     geo = m.get("geology") or {}
-    defaulted = [k for k in GEOLOGY_KEYS if geo.get(k) is None]
+    # fracture_spacing has no catalog default: absent, §1 keeps its hint text.
+    defaulted = [
+        k for k in GEOLOGY_KEYS if k != "fracture_spacing" and geo.get(k) is None
+    ]
     if defaulted:
         warn(
             "⚠️  geology." + "/".join(defaulted) + " not given — TOS catalog defaults "
@@ -1395,9 +1559,14 @@ def onboard_station(args: argparse.Namespace) -> int:
         )
     if not m.get("station_plate"):
         warn("⚠️  station_plate missing — site log §2 Tectonic Plate will say UNKNOWN")
+    if serial and rx.get("elevation_cutoff") is None and cutoff is None:
+        warn(
+            "⚠️  elevation cutoff not read from the receiver and not in the manifest "
+            "— nothing is written; site log §3 publishes its 0 deg default"
+        )
 
     # ---- Build the plan --------------------------------------------------
-    plan = build_plan(m, serial or "", start, dry_run)
+    plan = build_plan(m, serial or "", start, dry_run, elevation_cutoff=cutoff)
     if dry_run and pf_step:
         plan = [pf_step] + plan
     by_key = {s.key: s for s in plan}
@@ -1488,6 +1657,7 @@ def onboard_station(args: argparse.Namespace) -> int:
             station_id=sid,
             start=start,
             serial=serial or "",
+            elevation_cutoff=cutoff,
             position=(
                 [float(m["lat"]), float(m["lon"]), float(m["height"])]
                 if _have_coords(m)
