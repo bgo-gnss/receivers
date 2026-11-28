@@ -287,6 +287,13 @@ finished steps.
 - If step 1 itself fails after creating the station, the preflight refuses the
   resume (marker taken): finish its stations.cfg section by hand, then
   `--resume --mark-done station`.
+- The in-progress step is journaled **before** it runs, so a Ctrl-C or a
+  dropped SSH session resumes like a failure.
+- **The journal is local to the host and user that ran it.** A run that failed
+  on the laptop resumes only there; elsewhere `--resume` finds no journal and
+  a fresh run is refused (marker taken). Copy the JSON file across if needed.
+- Dry-run now reads TOS, so it needs the network and may prompt for TOS
+  credentials (configure `[tos]` in `database.cfg`).
 
 Keys that feed the IGS site log, so it does not publish defaults as fact. The
 attribute writes (plate, ARP, foundation depth, inscription) run **after**

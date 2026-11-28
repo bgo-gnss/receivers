@@ -1530,12 +1530,14 @@ def onboard_station(args: argparse.Namespace) -> int:
                 journal.mark_done(step.key, step.argv)
                 continue
         say(f"\n{'─' * 60}\n[{i}/{len(plan)}] {step.title}\n{'─' * 60}")
+        # Recorded BEFORE the run: a Ctrl-C or dropped SSH mid-verb then
+        # resumes exactly like a failure (half-written-install detection).
+        journal.mark_failed(step.key)
         if step.runner == "tos":
             rc = _run_tos_station_verb(step.argv)
         else:
             rc = _run_cfg_subverb(parser, step.argv)
         if rc != 0:
-            journal.mark_failed(step.key)
             warn(f"❌ step {i} ({step.title}) failed with exit {rc} — stopping.")
             warn(
                 "   Steps before this one HAVE been written to TOS. Do not re-run "

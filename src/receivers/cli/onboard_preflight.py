@@ -86,9 +86,41 @@ class TosLookup:
                 f"TOS read {endpoint} failed: {exc}"
             ) from exc
 
+    #: Station domains ``find_station_by_marker`` searches live.
+    _DOMAINS = ("geophysical", "meteorological", "hydrological")
+
     def marker_taken(self, sid: str) -> bool:
-        # No predicate: the marker namespace is shared across disciplines,
-        # and `tos station add` refuses a marker any station already holds.
+        """Does any station, of any discipline, hold marker ``sid``?
+
+        Not :meth:`TOSWriter.find_station_by_marker`: that one skips a domain
+        whose live search errors and falls back to the fuzzy index, which lags
+        entity creation — so a TOS hiccup could read a just-taken marker as
+        free. Here every live domain search must answer, or the check fails.
+        """
+        needle = sid.lower()
+        for domain in self._DOMAINS:
+            try:
+                hits = self._w._request(
+                    "POST",
+                    f"/entity/search/station/{domain}/",
+                    data={"code": "marker", "value": needle},
+                    _force_send=True,
+                )
+            except Exception as exc:  # noqa: BLE001
+                raise PreflightUnavailableError(
+                    f"TOS marker search ({domain}) failed: {exc}"
+                ) from exc
+            if isinstance(hits, dict):
+                hits = hits.get("objects") or []
+            for hit in hits if isinstance(hits, list) else []:
+                for a in (hit.get("attributes") or []) if isinstance(hit, dict) else []:
+                    if (
+                        a.get("code") == "marker"
+                        and a.get("date_to") is None
+                        and str(a.get("value") or "").lower() == needle
+                    ):
+                        return True
+        # Live search says free; the fuzzy index may still know an old one.
         try:
             return self._w.find_station_by_marker(sid) is not None
         except Exception as exc:  # noqa: BLE001
@@ -171,6 +203,14 @@ def _check_warehoused(
         )
         return None
     have = attr(dev, "model")
+    if model and not have:
+        out.append(
+            Finding(
+                "warn",
+                f"{what} {serial!r} has no model in TOS — cannot check it against "
+                f"the manifest's {model!r}",
+            )
+        )
     if model and have and _norm(have) != _norm(model):
         out.append(
             Finding(

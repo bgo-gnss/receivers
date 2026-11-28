@@ -642,6 +642,30 @@ def test_resume_reruns_the_failed_install_when_not_joined(orchestrated):
     assert _keys_run(orchestrated.calls)[0] == "receiver-install"
 
 
+def test_a_killed_step_resumes_like_a_failed_one(orchestrated, monkeypatch):
+    """Ctrl-C mid move-device: no exit code, but the journal still knows."""
+    from receivers.cli import onboard_station as mod
+
+    real = mod._run_cfg_subverb
+
+    def killed(parser, argv):
+        if argv[:3] == ["move-device", "--subtype", "gnss_receiver"]:
+            raise KeyboardInterrupt
+        return real(parser, argv)
+
+    monkeypatch.setattr(mod, "_run_cfg_subverb", killed)
+    with pytest.raises(KeyboardInterrupt):
+        orchestrated.go(apply=True)
+    assert orchestrated.journal().failed == "receiver-install"
+    monkeypatch.setattr(mod, "_run_cfg_subverb", real)
+    orchestrated.calls.clear()
+    orchestrated.look.gps["GRNV"] = 500
+    orchestrated.look.names[500] = "Grenivík"
+    orchestrated.look.install("gnss_receiver", "4108674", 300)  # it had joined
+    assert orchestrated.go(apply=True, resume=True) == 0
+    assert "receiver-install" not in _keys_run(orchestrated.calls)
+
+
 def test_mark_done_skips_a_step_finished_by_hand(orchestrated):
     _fail_then_resume(orchestrated)
     assert orchestrated.go(apply=True, resume=True, mark_done=["receiver-install"]) == 0
@@ -1065,6 +1089,73 @@ def test_tos_lookup_turns_read_failures_into_unavailable(monkeypatch):
     ):
         with pytest.raises(pf.PreflightUnavailableError):
             call()
+
+
+def test_marker_taken_fails_closed_when_one_live_search_errors():
+    """The writer's own lookup would skip the domain and ask the lagging index."""
+    from receivers.cli import onboard_preflight as pf
+
+    class HalfDown:
+        def _request(self, method, endpoint, **k):
+            if "meteorological" in endpoint:
+                raise ConnectionError("502 Bad Gateway")
+            return []
+
+        def find_station_by_marker(self, *a, **k):
+            return None  # the fuzzy fallback: "free"
+
+    look = pf.TosLookup.__new__(pf.TosLookup)
+    look._w = HalfDown()
+    with pytest.raises(pf.PreflightUnavailableError, match="meteorological"):
+        look.marker_taken("GRNV")
+
+
+def test_marker_taken_fails_closed_when_the_fallback_errors():
+    from receivers.cli import onboard_preflight as pf
+
+    class FallbackDown:
+        def _request(self, *a, **k):
+            return []  # every live domain: no such marker
+
+        def find_station_by_marker(self, *a, **k):
+            raise ConnectionError("basic_search timed out")
+
+    look = pf.TosLookup.__new__(pf.TosLookup)
+    look._w = FallbackDown()
+    with pytest.raises(pf.PreflightUnavailableError, match="basic_search"):
+        look.marker_taken("GRNV")
+
+
+def test_marker_taken_sees_an_open_marker_in_any_domain():
+    from receivers.cli import onboard_preflight as pf
+
+    class Hydro:
+        def _request(self, method, endpoint, **k):
+            if "hydrological" not in endpoint:
+                return []
+            return {
+                "objects": [
+                    {
+                        "attributes": [
+                            {"code": "marker", "value": "grnv", "date_to": None}
+                        ]
+                    }
+                ]
+            }
+
+        def find_station_by_marker(self, *a, **k):
+            raise AssertionError("not reached: the live search already answered")
+
+    look = pf.TosLookup.__new__(pf.TosLookup)
+    look._w = Hydro()
+    assert look.marker_taken("GRNV") is True
+
+
+def test_preflight_warns_when_tos_has_no_model():
+    look = FakeLookup()
+    look.devices[("antenna", "0015")] = _entity(100)
+    findings = _preflight(look)
+    assert findings == [("warn", findings[0][1])] and "no model" in findings[0][1]
 
 
 # -- journal ----------------------------------------------------------------------
