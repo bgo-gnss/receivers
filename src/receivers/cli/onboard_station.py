@@ -390,13 +390,16 @@ def _site_log_errors(data: Dict[str, Any]) -> List[str]:
 
     nfz = geo.get("near_fault_zones")
     if nfz is not None:
-        # The site-log renderer upper-cases the stored value and only
-        # translates nei/já, so TOS must hold yes/no — a stored "true" would
-        # publish "Fault zones nearby : TRUE".
+        # TOS types this as a boolean (constraint ^(true|false)$, and 100 of
+        # 118 GPS stations store true/false), so normalise to that spelling.
+        # The site-log renderer maps TRUE/FALSE → YES/NO (tostools 8c2293e).
+        text = nfz if isinstance(nfz, str) else None
         if isinstance(nfz, bool):
-            geo["near_fault_zones"] = "yes" if nfz else "no"
-        elif isinstance(nfz, str) and nfz.strip().lower() in ("yes", "no"):
-            geo["near_fault_zones"] = nfz.strip().lower()
+            geo["near_fault_zones"] = "true" if nfz else "false"
+        elif text is not None and text.strip().lower() in ("true", "yes", "já", "ja"):
+            geo["near_fault_zones"] = "true"
+        elif text is not None and text.strip().lower() in ("false", "no", "nei"):
+            geo["near_fault_zones"] = "false"
         else:
             errors.append(
                 f"geology.near_fault_zones must be true/false (or yes/no), got {nfz!r}"
@@ -720,6 +723,11 @@ def build_plan(m: Dict[str, Any], serial: str, start: str, dry_run: bool) -> Lis
     participants = m.get("participants") or "bgo@vedur.is"
 
     steps: List[Step] = []
+    # Attribute writes run AFTER every device is joined. A failed run cannot
+    # be resumed, so a refused or reindex-lagged attribute write must never
+    # strand the monument/modem/SIM un-joined — at worst it leaves a few
+    # low-stakes values to set by hand.
+    attrs: List[Step] = []
     no_dry = [] if dry_run else ["--no-dry-run"]
 
     # 1. Site + station + cfg
@@ -759,12 +767,12 @@ def build_plan(m: Dict[str, Any], serial: str, start: str, dry_run: bool) -> Lis
     argv += no_dry
     steps.append(Step("station + site + stations.cfg", argv))
 
-    # 1b. Tectonic plate (site log §2). A station attribute no cfg verb
-    #     writes, so it goes through tosGPS (GPS-profiled: the marker cannot
-    #     resolve to a SIL/DOAS station). Undated → the station's date_start.
+    # Tectonic plate (site log §2). A station attribute no cfg verb writes,
+    # so it goes through tosGPS (GPS-profiled: the marker cannot resolve to a
+    # SIL/DOAS station). Undated → the station's date_start.
     plate = m.get("station_plate")
     if plate:
-        steps.append(
+        attrs.append(
             Step(
                 "tectonic plate (site log §2)",
                 ["set", sid, "tectonic_plate", PLATE_NAMES[plate]] + no_dry,
@@ -772,7 +780,7 @@ def build_plan(m: Dict[str, Any], serial: str, start: str, dry_run: bool) -> Lis
             )
         )
     else:
-        steps.append(
+        attrs.append(
             Step(
                 "tectonic plate (site log §2)",
                 [],
@@ -877,7 +885,7 @@ def build_plan(m: Dict[str, Any], serial: str, start: str, dry_run: bool) -> Lis
             steps.append(Step("radome install (site log §4)", [], "skipped: no radome"))
 
         if ant.get("reference_point"):
-            steps.append(
+            attrs.append(
                 _set_attr_step(
                     sid,
                     "antenna",
@@ -908,7 +916,7 @@ def build_plan(m: Dict[str, Any], serial: str, start: str, dry_run: bool) -> Lis
         # add-monument has no flag for these; set-attr dates them from the
         # monument's install (= start).
         if mon.get("foundation_depth") is not None:
-            steps.append(
+            attrs.append(
                 _set_attr_step(
                     sid,
                     "monument",
@@ -919,7 +927,7 @@ def build_plan(m: Dict[str, Any], serial: str, start: str, dry_run: bool) -> Lis
                 )
             )
         if mon.get("inscription"):
-            steps.append(
+            attrs.append(
                 _set_attr_step(
                     sid,
                     "monument",
@@ -969,7 +977,7 @@ def build_plan(m: Dict[str, Any], serial: str, start: str, dry_run: bool) -> Lis
     else:
         steps.append(Step("SIM", [], "skipped: router.probe missing"))
 
-    return steps
+    return steps + attrs
 
 
 def _port_forward_step(m: Dict[str, Any], dry_run: bool) -> Optional[Step]:

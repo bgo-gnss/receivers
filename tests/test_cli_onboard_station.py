@@ -121,7 +121,7 @@ FULL_MANIFEST = {
         "characteristic": "bedrock",
         "bedrock_type": "igneous",
         "bedrock_condition": "jointed",
-        "near_fault_zones": "no",
+        "near_fault_zones": "false",
     },
     "receiver": {"probe": "10.4.1.250", "type": "PolaRx5"},
     "antenna": {
@@ -158,23 +158,39 @@ def test_build_plan_full_sequence():
     plan = _full_plan()
     assert [s.title for s in plan] == [
         "station + site + stations.cfg",
-        "tectonic plate (site log §2)",
         "receiver warehouse intake",
         "receiver install",
         "antenna install",
         "radome install (site log §4)",
-        "antenna reference point (site log §4)",
         "monument",
-        "monument foundation depth (site log §1)",
-        "monument inscription (site log §1)",
         "router (modem)",
         "SIM",
+        "tectonic plate (site log §2)",
+        "antenna reference point (site log §4)",
+        "monument foundation depth (site log §1)",
+        "monument inscription (site log §1)",
     ]
     # Every write-capable step commits in apply mode.
     for step in plan:
         assert "--no-dry-run" in step.argv, step.title
     # The receiver install uses the probed serial.
-    assert _flag(plan[3].argv, "--serial") == "4108674"
+    assert _flag(plan[2].argv, "--serial") == "4108674"
+
+
+def test_attribute_writes_come_after_every_device_join():
+    """A refused attribute write must not strand un-joined devices (no resume)."""
+    plan = [s for s in _full_plan() if s.argv]
+    joins = [
+        i
+        for i, s in enumerate(plan)
+        if s.argv[0]
+        in ("add-tos-station", "add-receiver", "move-device", "add-monument")
+        or s.argv[0].startswith("replace-")
+    ]
+    attr = [
+        i for i, s in enumerate(plan) if s.runner == "tos" or s.argv[0] == "set-attr"
+    ]
+    assert attr and max(joins) < min(attr)
 
 
 def test_build_plan_shares_one_install_instant():
@@ -231,7 +247,7 @@ def test_geology_forwarded_to_add_tos_station():
     assert _flag(argv, "--geological-characteristic") == "bedrock"
     assert _flag(argv, "--bedrock-type") == "igneous"
     assert _flag(argv, "--bedrock-condition") == "jointed"
-    assert _flag(argv, "--is-near-fault-zones") == "no"
+    assert _flag(argv, "--is-near-fault-zones") == "false"
 
 
 def test_device_attribute_steps_carry_no_intent_and_no_date():
@@ -249,14 +265,52 @@ def test_device_attribute_steps_carry_no_intent_and_no_date():
     )
 
 
-def test_every_cfg_step_parses_through_the_real_parser():
+def test_every_step_parses_through_the_real_parser():
     """Guards against building a flag a verb does not have (fails only in apply)."""
+    import argparse
+
+    from tostools.tos import _add_station_set_parser
+
     from receivers.cli.onboard_station import _build_cfg_parser
 
-    parser = _build_cfg_parser()
+    cfg_parser = _build_cfg_parser()
+    tos_root = argparse.ArgumentParser()
+    _add_station_set_parser(tos_root.add_subparsers())
+    seen = set()
     for step in _full_plan():
-        if step.argv and step.runner == "cfg":
-            parser.parse_args(["cfg"] + step.argv)
+        if not step.argv:
+            continue
+        seen.add(step.runner)
+        if step.runner == "cfg":
+            cfg_parser.parse_args(["cfg"] + step.argv)
+        else:
+            tos_root.parse_args(step.argv)
+    assert seen == {"cfg", "tos"}
+
+
+@pytest.mark.parametrize(
+    "given, stored",
+    [
+        (True, "true"),
+        (False, "false"),
+        ("yes", "true"),
+        ("nei", "false"),
+        ("já", "true"),
+    ],
+)
+def test_near_fault_zones_normalised_to_tos_boolean(tmp_path, given, stored):
+    import yaml
+
+    text = yaml.safe_dump(
+        {
+            "station_id": "GRNV",
+            "name": "Grenivík",
+            "geology": {"near_fault_zones": given},
+        },
+        allow_unicode=True,
+    )
+    m = load_manifest(_write_manifest(tmp_path, text))
+    assert m["geology"]["near_fault_zones"] == stored
 
 
 # ---------------------------------------------------------------------------
@@ -303,8 +357,8 @@ def test_manifest_coerces_lossless_yaml_types(tmp_path):
     m = load_manifest(path)
     assert m["date_start"] == "2026-11-24"
     assert m["station_plate"] == "EURA"
-    # Stored as yes/no: the renderer upper-cases it, so "false" would publish FALSE.
-    assert m["geology"]["near_fault_zones"] == "no"
+    # TOS boolean spelling (YAML `no` → False → "false").
+    assert m["geology"]["near_fault_zones"] == "false"
     assert m["lat"] == 0.0  # a zero coordinate is a coordinate
 
 
@@ -383,7 +437,7 @@ def test_clash_executes_nothing(orchestrated):
 
 
 def test_failure_stops_the_sequence_and_lists_the_rest(orchestrated, capsys):
-    orchestrated.state["fail_at"] = 3  # receiver warehouse intake fails
+    orchestrated.state["fail_at"] = 3  # receiver install fails
     assert orchestrated.go(apply=True) == 1
     assert len(orchestrated.calls) == 3
     err = capsys.readouterr().err

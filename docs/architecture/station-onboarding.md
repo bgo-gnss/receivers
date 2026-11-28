@@ -255,11 +255,13 @@ nothing against TOS.** If a step fails in `--no-dry-run`, the earlier steps
 are already in TOS and the run **cannot be resumed**. It prints the remaining
 commands to finish by hand.
 
-Keys that feed the IGS site log, so it does not publish defaults as fact:
+Keys that feed the IGS site log, so it does not publish defaults as fact. The
+attribute writes (plate, ARP, foundation depth, inscription) run **after**
+every device is joined, so a refused write cannot leave hardware un-joined:
 
 | Manifest key | TOS attribute | Site log |
 |---|---|---|
-| `geology.characteristic` / `bedrock_type` / `bedrock_condition` / `near_fault_zones` | station (forwarded to `tos station add`) | §1. If omitted, the catalog defaults bedrock / igneous / weathered / yes are published |
+| `geology.characteristic` / `bedrock_type` / `bedrock_condition` / `near_fault_zones` (true\|false, the TOS boolean) | station (forwarded to `tos station add`) | §1. If omitted, the catalog defaults bedrock / igneous / weathered / yes are published |
 | `station_plate` (NOAM\|EURA) | station `tectonic_plate` (via `tosGPS station set`) | §2. If omitted, it says UNKNOWN |
 | `monument.model` (required with `monument.height`) | monument model | §1 description + foundation. Must be a key of `MONUMENT_MODEL_TO_IGS` |
 | `monument.foundation_depth`, `monument.inscription` | monument (via `set-attr`) | §1 |

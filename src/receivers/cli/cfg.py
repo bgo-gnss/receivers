@@ -5076,8 +5076,8 @@ and every RINEX header comes out incomplete.
     )
     ats.add_argument(
         "--is-near-fault-zones",
-        metavar="yes|no",
-        help="Site-log §1 'Fault zones nearby' (TOS catalog default: yes)",
+        metavar="true|false",
+        help="Site-log §1 'Fault zones nearby' — TOS boolean (catalog default: yes)",
     )
     ats.add_argument(
         "--in-network-epos",
