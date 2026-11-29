@@ -50,6 +50,17 @@ logger = logging.getLogger(__name__)
 DEFAULT_CONTROL_PORT = 28784  # Plaintext
 DEFAULT_SECURE_CONTROL_PORT = 28783  # TLS (same protocol, wrapped)
 DEFAULT_TIMEOUT = 10.0
+#: Deadline for one command reply. Cellular links occasionally take >1 s.
+COMMAND_REPLY_TIMEOUT_S = 5.0
+#: Granularity of the read loop (each recv blocks at most this long).
+_RECV_SLICE_S = 0.5
+#: A reply is complete when it ends in the receiver's command prompt.
+_PROMPT_AT_END = re.compile(r"IP\d+>\s*$")
+
+
+def reply_complete(buf: bytes) -> bool:
+    """True when ``buf`` ends in an ``IPxx>`` command prompt."""
+    return bool(_PROMPT_AT_END.search(buf.decode("utf-8", errors="ignore")))
 
 
 class PolaRX5TCPClient:
@@ -119,7 +130,7 @@ class PolaRX5TCPClient:
                 ctx.check_hostname = False
                 ctx.verify_mode = ssl.CERT_NONE
                 self._sock = ctx.wrap_socket(raw)
-                self.logger.debug(f"TLS connected ({self._sock.version()})")  # type: ignore[attr-defined]
+                self.logger.debug(f"TLS connected ({self._sock.version()})")
             else:
                 self._sock = raw
 
@@ -232,15 +243,28 @@ class PolaRX5TCPClient:
         m = re.search(r"IP(\d+)", prompt)
         return f"IP{m.group(1)}" if m else "IP11"
 
-    def send_command(self, command: str, wait_time: float = 0.1) -> str:
-        """Send a text command and receive response.
+    def send_command(
+        self, command: str, wait_time: float = 0.1, timeout: Optional[float] = None
+    ) -> str:
+        """Send a text command and return the complete reply.
+
+        Reads until the reply ends in the ``IPxx>`` prompt or the deadline
+        passes. The old implementation slept ``wait_time`` and did ONE
+        ``recv()``: a reply slower than ``wait_time`` + the socket timeout came
+        back empty, a reply split across TCP segments (``lstInternalFile,
+        Identification`` arrives as 1338 B + 214 B) came back truncated, and the
+        unread remainder was returned as the start of the NEXT command's reply.
 
         Args:
             command: Command string (without newline)
-            wait_time: Time to wait for response
+            wait_time: Kept for compatibility; the reply deadline is never
+                shorter than this.
+            timeout: Reply deadline in seconds (default
+                ``COMMAND_REPLY_TIMEOUT_S``). An incomplete reply at the
+                deadline is returned as-is and logged.
 
         Returns:
-            Response string
+            Response string (may be partial if the deadline passed)
 
         Raises:
             ConnectionError: If not connected
@@ -248,15 +272,66 @@ class PolaRX5TCPClient:
         if not self._sock:
             raise ConnectionError("Not connected")
 
-        command = command.strip()
-        self._sock.send((command + "\n").encode("utf-8"))
-        time.sleep(wait_time)
-
+        sock = self._sock
+        previous_timeout = sock.gettimeout()
         try:
-            response = self._sock.recv(8192).decode("utf-8", errors="ignore")
-            return response
-        except TimeoutError:
-            return ""
+            stale = self._drain_pending(sock)
+            if stale:
+                self.logger.debug(
+                    f"Discarded {len(stale)} stale byte(s) before '{command.strip()}'"
+                )
+
+            command = command.strip()
+            sock.sendall((command + "\n").encode("utf-8"))
+
+            budget = max(
+                wait_time, COMMAND_REPLY_TIMEOUT_S if timeout is None else timeout
+            )
+            deadline = time.monotonic() + budget
+            response = b""
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self.logger.debug(
+                        f"Reply to '{command}' incomplete after {budget:.1f}s "
+                        f"({len(response)} bytes)"
+                    )
+                    break
+                sock.settimeout(min(_RECV_SLICE_S, remaining))
+                try:
+                    chunk = sock.recv(8192)
+                except TimeoutError:
+                    continue
+                if not chunk:  # peer closed
+                    break
+                response += chunk
+                if reply_complete(response):
+                    break
+            return response.decode("utf-8", errors="ignore")
+        finally:
+            try:
+                sock.settimeout(previous_timeout)
+            except OSError:
+                pass
+
+    @staticmethod
+    def _drain_pending(sock: socket.socket) -> bytes:
+        """Read and return whatever is already buffered, without blocking.
+
+        Anything here is the tail of an earlier reply (or unsolicited output);
+        leaving it would prefix the next command's reply.
+        """
+        drained = b""
+        sock.settimeout(0.0)
+        while True:
+            try:
+                chunk = sock.recv(8192)
+            except (BlockingIOError, ssl.SSLWantReadError, TimeoutError):
+                break
+            if not chunk:
+                break
+            drained += chunk
+        return drained
 
     def send_commands(
         self, commands: List[str], wait_time: float = 0.1
