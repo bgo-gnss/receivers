@@ -54,13 +54,21 @@ DEFAULT_TIMEOUT = 10.0
 COMMAND_REPLY_TIMEOUT_S = 5.0
 #: Granularity of the read loop (each recv blocks at most this long).
 _RECV_SLICE_S = 0.5
-#: A reply is complete when it ends in the receiver's command prompt.
-_PROMPT_AT_END = re.compile(r"IP\d+>\s*$")
+#: A reply ends in the receiver's command prompt, followed either by nothing or
+#: by binary SBF output (``$@`` sync) streaming on the same connection.
+_PROMPT_END = re.compile(r"IP\d+>(?=\s*$|\$@)")
+_ANY_PROMPT = re.compile(r"IP\d+>")
+
+
+def reply_end(text: str) -> Optional[int]:
+    """Index just past the prompt that ends the first complete reply, or None."""
+    m = _PROMPT_END.search(text)
+    return m.end() if m else None
 
 
 def reply_complete(buf: bytes) -> bool:
-    """True when ``buf`` ends in an ``IPxx>`` command prompt."""
-    return bool(_PROMPT_AT_END.search(buf.decode("utf-8", errors="ignore")))
+    """True when ``buf`` holds a reply terminated by an ``IPxx>`` prompt."""
+    return reply_end(buf.decode("utf-8", errors="ignore")) is not None
 
 
 class PolaRX5TCPClient:
@@ -113,6 +121,9 @@ class PolaRX5TCPClient:
         #: must not report success in that case — the receiver will have refused
         #: every command that followed.
         self.auth_failed = False
+        #: Replies still owed by the receiver: a command whose reply missed its
+        #: deadline may answer later, and must not be taken for the next reply.
+        self._owed_replies = 0
 
     def connect(self) -> bool:
         """Establish TCP connection to receiver.
@@ -274,14 +285,18 @@ class PolaRX5TCPClient:
 
         sock = self._sock
         previous_timeout = sock.gettimeout()
+        command = command.strip()
+        token = command.split(",")[0].strip().lower()
         try:
             stale = self._drain_pending(sock)
+            sock.settimeout(previous_timeout)  # never sendall on a non-blocking socket
             if stale:
+                answered = len(_ANY_PROMPT.findall(stale.decode("utf-8", "ignore")))
+                self._owed_replies = max(0, self._owed_replies - answered)
                 self.logger.debug(
-                    f"Discarded {len(stale)} stale byte(s) before '{command.strip()}'"
+                    f"Discarded {len(stale)} stale byte(s) before '{command}'"
                 )
 
-            command = command.strip()
             sock.sendall((command + "\n").encode("utf-8"))
 
             budget = max(
@@ -292,6 +307,7 @@ class PolaRX5TCPClient:
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
+                    self._owed_replies += 1
                     self.logger.debug(
                         f"Reply to '{command}' incomplete after {budget:.1f}s "
                         f"({len(response)} bytes)"
@@ -305,8 +321,16 @@ class PolaRX5TCPClient:
                 if not chunk:  # peer closed
                     break
                 response += chunk
-                if reply_complete(response):
-                    break
+                text = response.decode("utf-8", errors="ignore")
+                end = reply_end(text)
+                if end is None:
+                    continue
+                if self._owed_replies and token not in text[:end].lower():
+                    # The late answer to an earlier command, not ours: drop it.
+                    self._owed_replies -= 1
+                    response = text[end:].encode("utf-8")
+                    continue
+                return text[:end]
             return response.decode("utf-8", errors="ignore")
         finally:
             try:
@@ -326,7 +350,12 @@ class PolaRX5TCPClient:
         while True:
             try:
                 chunk = sock.recv(8192)
-            except (BlockingIOError, ssl.SSLWantReadError, TimeoutError):
+            except (
+                BlockingIOError,
+                ssl.SSLWantReadError,
+                ssl.SSLWantWriteError,
+                TimeoutError,
+            ):
                 break
             if not chunk:
                 break

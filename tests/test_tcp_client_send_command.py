@@ -7,6 +7,7 @@ the first segment only (or nothing), and the unread rest became the start of the
 next command's reply.
 """
 
+import ssl
 import time
 from typing import List, Optional, Union
 
@@ -26,7 +27,10 @@ class FakeSock:
         reply: List[Union[bytes, Gap]],
         pending: Optional[List[bytes]] = None,
         close_after: bool = False,
+        drain_exc: type = BlockingIOError,
     ) -> None:
+        self.drain_exc = drain_exc
+        self.timeout_at_send: List[Optional[float]] = []
         self.reply = list(reply)
         self.pending = list(pending or [])
         self.close_after = close_after
@@ -43,13 +47,14 @@ class FakeSock:
 
     def sendall(self, data: bytes) -> None:
         self.sent.append(data)
+        self.timeout_at_send.append(self.timeout)
         self._sent_yet = True
 
     def recv(self, _n: int) -> bytes:
         if self.timeout == 0.0:  # drain mode: only what is already buffered
             if self.pending:
                 return self.pending.pop(0)
-            raise BlockingIOError
+            raise self.drain_exc
         if self.pending:  # a real socket hands out buffered bytes first
             return self.pending.pop(0)
         if not self._sent_yet:
@@ -86,9 +91,56 @@ IDENT_2 = b'"PolaRx5" serialnr="4103756"/>\r\nIP11>'
 
 def test_reply_split_across_segments_is_returned_whole() -> None:
     sock = FakeSock([IDENT_1, IDENT_2])
+    t0 = time.monotonic()
     out = client_with(sock).send_command("lstInternalFile, Identification", 0.1)
     assert 'serialnr="4103756"' in out
     assert out.endswith("IP11>")
+    # Stops at the prompt; it does not wait out the deadline.
+    assert time.monotonic() - t0 < 0.5
+
+
+def test_default_deadline_bounds_a_silent_receiver(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(tc, "COMMAND_REPLY_TIMEOUT_S", 0.2)
+    t0 = time.monotonic()
+    out = client_with(FakeSock([])).send_command("x")
+    assert out == ""
+    assert 0.15 <= time.monotonic() - t0 < 1.0
+
+
+def test_late_reply_is_not_taken_for_the_next_commands_reply() -> None:
+    sock = FakeSock(
+        [
+            0.4,  # command A's reply misses its 0.2 s deadline ...
+            b"$R: getLogSession\r\n  late A\r\nIP11>",  # ... and arrives late
+            b"$R: getElevationMask\r\n  ElevationMask, Tracking, 0\r\nIP11>",
+        ]
+    )
+    c = client_with(sock)
+    assert c.send_command("getLogSession", timeout=0.2) == ""
+    out = c.send_command("getElevationMask", timeout=2.0)
+    assert out.startswith("$R: getElevationMask")
+    assert "late A" not in out
+
+
+def test_binary_output_after_the_prompt_does_not_cost_the_deadline() -> None:
+    sock = FakeSock([b"$R: x\r\n  ok\r\nIP11>$@\x01\x02\x03binary"])
+    t0 = time.monotonic()
+    out = client_with(sock).send_command("x", timeout=3.0)
+    assert out.endswith("IP11>")
+    assert time.monotonic() - t0 < 0.5
+
+
+def test_command_is_never_sent_on_a_non_blocking_socket() -> None:
+    sock = FakeSock([b"ok\r\nIP11>"])
+    client_with(sock).send_command("x")
+    assert sock.timeout_at_send and sock.timeout_at_send[0] != 0.0
+
+
+def test_tls_drain_stops_on_want_read() -> None:
+    sock = FakeSock([b"$R: x\r\nIP11>"], drain_exc=ssl.SSLWantReadError)
+    assert client_with(sock).send_command("x").endswith("IP11>")
 
 
 def test_reply_slower_than_wait_time_is_not_lost() -> None:
@@ -146,6 +198,8 @@ def test_wait_time_never_shortens_the_deadline() -> None:
     [
         (b"$R: x\r\nIP10>", True),
         (b"$R: x\r\nIP17> \r\n", True),
+        (b"$R: x\r\nIP11>$@\x00", True),
+        (b"IP11> mid-text", False),
         (b"$R; lst\r\n---->", False),
         (IDENT_1, False),
         (b"", False),
