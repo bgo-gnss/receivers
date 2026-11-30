@@ -3108,7 +3108,10 @@ class PolaRX5(BaseReceiver):
                 if port_status and extractor:
                     control_ok = port_status.get("control", {}).get("open", False)
                     try:
-                        live_data = extractor.extract_health_data()
+                        # Reuse the port check above instead of probing again.
+                        live_data = extractor.extract_health_data(
+                            port_status=port_status
+                        )
 
                         if live_data.get("metrics"):
                             metrics = live_data["metrics"]

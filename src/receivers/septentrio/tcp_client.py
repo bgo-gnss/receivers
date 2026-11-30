@@ -71,6 +71,39 @@ def reply_complete(buf: bytes) -> bool:
     return reply_end(buf.decode("utf-8", errors="ignore")) is not None
 
 
+def drain_pending(sock: socket.socket) -> bytes:
+    """Read and return whatever is already buffered, without blocking.
+
+    Anything here is the tail of an earlier reply (or unsolicited output);
+    leaving it would prefix the next command's reply. Leaves the socket
+    NON-BLOCKING: the caller must restore its timeout before the next send.
+    """
+    return drain_or_eof(sock)[0]
+
+
+def drain_or_eof(sock: socket.socket) -> Tuple[bytes, bool]:
+    """Like :func:`drain_pending`, also reporting whether the peer has closed.
+
+    A reused socket whose peer hung up still accepts one ``sendall``; only a
+    read returning ``b""`` says the connection is gone.
+    """
+    drained = b""
+    sock.settimeout(0.0)
+    while True:
+        try:
+            chunk = sock.recv(8192)
+        except (
+            BlockingIOError,
+            ssl.SSLWantReadError,
+            ssl.SSLWantWriteError,
+            TimeoutError,
+        ):
+            return drained, False
+        if not chunk:
+            return drained, True
+        drained += chunk
+
+
 class PolaRX5TCPClient:
     """Unified TCP client for PolaRX5 receiver communication.
 
@@ -340,27 +373,8 @@ class PolaRX5TCPClient:
 
     @staticmethod
     def _drain_pending(sock: socket.socket) -> bytes:
-        """Read and return whatever is already buffered, without blocking.
-
-        Anything here is the tail of an earlier reply (or unsolicited output);
-        leaving it would prefix the next command's reply.
-        """
-        drained = b""
-        sock.settimeout(0.0)
-        while True:
-            try:
-                chunk = sock.recv(8192)
-            except (
-                BlockingIOError,
-                ssl.SSLWantReadError,
-                ssl.SSLWantWriteError,
-                TimeoutError,
-            ):
-                break
-            if not chunk:
-                break
-            drained += chunk
-        return drained
+        """See :func:`drain_pending`."""
+        return drain_pending(sock)
 
     def send_commands(
         self, commands: List[str], wait_time: float = 0.1

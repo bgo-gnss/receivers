@@ -26,16 +26,39 @@ _real_connect_ex = socket.socket.connect_ex
 _real_create = socket.create_connection
 
 
+_LOOPBACK = {"127.0.0.1", "::1", "localhost"}
+
+
+def _is_loopback(address) -> bool:
+    """A loopback peer is not "outbound": fake receivers on 127.0.0.1 are fine."""
+    return isinstance(address, tuple) and bool(address) and address[0] in _LOOPBACK
+
+
 def _blocked(*a, **k):
     raise NetworkBlockedError(
         f"outbound network blocked by test guard: {a[1] if len(a) > 1 else a}"
     )
 
 
+def _guarded(real):
+    def method(self, address, *a, **k):
+        if _is_loopback(address):
+            return real(self, address, *a, **k)
+        return _blocked(self, address)
+
+    return method
+
+
+def _guarded_create(address, *a, **k):
+    if _is_loopback(address):
+        return _real_create(address, *a, **k)
+    return _blocked(None, address)
+
+
 def pytest_configure(config):
-    socket.socket.connect = _blocked
-    socket.socket.connect_ex = _blocked
-    socket.create_connection = _blocked
+    socket.socket.connect = _guarded(_real_connect)
+    socket.socket.connect_ex = _guarded(_real_connect_ex)
+    socket.create_connection = _guarded_create
 
 
 def pytest_unconfigure(config):
