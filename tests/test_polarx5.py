@@ -139,6 +139,10 @@ class TestPolaRX5:
         assert health["station_id"] == "REYK"
         assert health["receiver_type"] == "PolaRX5"
         assert health["overall_status"] == "healthy"
+        # The health check reuses its port probe: extraction must not probe
+        # the ports a second time (it used to, adding 3+ connections per check).
+        extractor._check_port_status.assert_called_once()
+        extractor.extract_health_data.assert_called_once_with(port_status=healthy_ports)
 
     def test_is_gz_file(self):
         """Test gzip file detection."""

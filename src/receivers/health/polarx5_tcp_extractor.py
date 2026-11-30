@@ -27,10 +27,12 @@ import socket
 import ssl
 import struct
 import time
+from contextlib import contextmanager
 from datetime import UTC, datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from ..septentrio.fw_policy import firmware_requires_auth, should_attempt_login
+from ..septentrio.tcp_client import drain_or_eof
 from .metrics import MetricChecker, load_thresholds
 
 #: Backwards-compatible alias. The policy now lives in
@@ -120,6 +122,10 @@ class PolaRX5TCPExtractor:
         5902  # ReceiverSetup - model, firmware, serial (all fw versions)
     )
 
+    # How long to wait, after a block arrived on a shared session, for the
+    # esoc's trailing text + prompt (measured up to ~0.4 s behind the block).
+    ESOC_PROMPT_WAIT_S = 1.5
+
     SECURE_CONTROL_PORT = (
         28783  # TLS port — used when sis=secure (fw upgrade resets to this)
     )
@@ -159,6 +165,14 @@ class PolaRX5TCPExtractor:
         self.use_tls = (
             False  # Set on first TLS fallback; subsequent connections reuse TLS
         )
+        # One TCP session per health check (see _single_session). Outside that
+        # context every query still opens its own connection, as before.
+        self._session_active = False
+        self._session_sock: Optional[socket.socket] = None
+        self._session_conn_id = "IP11"
+        self._session_login: Optional[Tuple[bool, bool]] = None
+        self.connections_opened = 0  # control-port connections, for tests/diagnostics
+        self._session_drop = False  # see _note_session_drop
 
         # TCP credentials for fw 5.7.0 authentication
         # Loaded from receivers.cfg [polarx5] section, with per-station override
@@ -225,7 +239,7 @@ class PolaRX5TCPExtractor:
                 ctx = ssl.create_default_context()
                 ctx.check_hostname = False
                 ctx.verify_mode = ssl.CERT_NONE
-                return ctx.wrap_socket(raw)  # type: ignore[return-value]
+                return ctx.wrap_socket(raw)
             return raw
         except ConnectionRefusedError:
             if self.use_tls or self.port == self.SECURE_CONTROL_PORT:
@@ -240,16 +254,138 @@ class PolaRX5TCPExtractor:
             ctx = ssl.create_default_context()
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
-            sock = ctx.wrap_socket(raw)  # type: ignore[assignment]
+            sock = ctx.wrap_socket(raw)
             self.use_tls = True
             self.port = self.SECURE_CONTROL_PORT
             self.logger.info(
                 f"[{self.station_id}] TLS fallback active — receiver is in sis=secure mode"
             )
-            return sock  # type: ignore[return-value]
+            return sock
 
-    def extract_health_data(self) -> Dict[str, Any]:
+    @contextmanager
+    def _single_session(self) -> Iterator[None]:
+        """Run every query inside on ONE control-port connection.
+
+        The session is opened lazily by the first query that needs a socket and
+        closed on exit. Before this, a health check opened a new connection (and
+        on fw 5.7 sent a new login) for every SBF block: ~10 per check, every
+        5 minutes, on receivers that run for years without a restart. SEYD, FAGD
+        and GRVV (2026-11) all ended up refusing the control port until rebooted.
+
+        If the session breaks mid-check, the next query opens a fresh one, so a
+        lossy cellular link costs no more connections than the old code did.
+        """
+        self._session_active = True
+        try:
+            yield
+        finally:
+            self._session_active = False
+            self._close_session()
+
+    def _close_session(self) -> None:
+        sock, self._session_sock = self._session_sock, None
+        self._session_login = None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def _acquire(self) -> Tuple[socket.socket, str, bool]:
+        """Return ``(sock, connection_id, owned)`` for one query.
+
+        ``owned`` means the caller must close it (no session active). A session
+        socket is first drained of anything left over from the previous reply.
+        """
+        if self._session_active and self._session_sock is not None:
+            sock = self._session_sock
+            stale, closed = drain_or_eof(sock)
+            if closed:
+                self.logger.debug("Session closed by the receiver — reconnecting")
+                self._close_session()
+            else:
+                sock.settimeout(self.timeout)  # never sendall on a non-blocking socket
+                if stale:
+                    self.logger.debug(
+                        f"Discarded {len(stale)} stale byte(s) on session"
+                    )
+                return sock, self._session_conn_id, False
+        sock = self._open_socket()
+        self.connections_opened += 1
+        try:
+            prompt = sock.recv(1024)
+        except BaseException:
+            sock.close()
+            raise
+        conn_id = self._parse_connection_id(prompt)
+        if self._session_active:
+            self._session_sock, self._session_conn_id = sock, conn_id
+            self._session_login = None
+            return sock, conn_id, False
+        return sock, conn_id, True
+
+    def _release(
+        self, sock: Optional[socket.socket], owned: bool, broken: bool
+    ) -> None:
+        """Close an owned socket; drop a session socket that failed mid-query."""
+        if sock is None:
+            return
+        if owned:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        elif broken and sock is self._session_sock:
+            self._close_session()
+
+    def _note_session_drop(
+        self,
+        sock: Optional[socket.socket],
+        owned: bool,
+        broken: bool,
+        answered: bool,
+    ) -> None:
+        """Remember that a SESSION socket died before this query was answered.
+
+        Only then is a retry safe and useful: nothing came back for it, and the
+        failure was the connection, not the receiver. A connect that failed
+        (``sock is None``) is not retried, so a refusing receiver still costs
+        one attempt per query, exactly as before.
+        """
+        self._session_drop = bool(
+            broken and sock is not None and not owned and not answered
+        )
+
+    def _take_session_drop(self) -> bool:
+        dropped, self._session_drop = self._session_drop, False
+        return dropped
+
+    def _ensure_login(self, sock: socket.socket, owned: bool) -> bool:
+        """``_login`` once per session socket (every time on an owned socket).
+
+        Re-runs when ``_auth_required`` flipped since the last attempt — a
+        receiver that answered "Not authorized" deserves the login it skipped.
+        """
+        if owned:
+            return self._login(sock)
+        if self._session_login is not None and self._session_login[0] == (
+            self._auth_required
+        ):
+            return self._session_login[1]
+        ok = self._login(sock)
+        self._session_login = (self._auth_required, ok)
+        return ok
+
+    def extract_health_data(
+        self, port_status: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
         """Extract health data from all available SBF blocks.
+
+        All queries share one control-port connection (``_single_session``).
+
+        Args:
+            port_status: A port check the caller already ran. When given it is
+                used as-is instead of probing every port a second time.
 
         Returns:
             Dictionary with extracted health data in standardized format
@@ -261,70 +397,17 @@ class PolaRX5TCPExtractor:
             "data_quality": {},
         }
 
+        opened_before = self.connections_opened
         try:
-            # Check port status (FTP, HTTP, control)
-            port_status = self._check_port_status()
-            if port_status:
-                health_data["metrics"]["ports"] = port_status
-
-            # Query PowerStatus for voltage
-            power_data = self._query_power_status()
-            if power_data:
-                health_data["metrics"]["power"] = power_data
-
-            # Query ReceiverStatus for CPU, temperature, uptime
-            receiver_data = self._query_receiver_status()
-            if receiver_data:
-                if "cpu_load" in receiver_data:
-                    health_data["metrics"]["cpu_load"] = receiver_data["cpu_load"]
-                if "temperature" in receiver_data:
-                    health_data["metrics"]["temperature"] = receiver_data["temperature"]
-                if "uptime_seconds" in receiver_data:
-                    health_data["metrics"]["uptime_seconds"] = receiver_data[
-                        "uptime_seconds"
-                    ]
-                for key in ("rx_status", "rx_error", "ext_error", "receiver_errors"):
-                    if key in receiver_data:
-                        health_data["metrics"][key] = receiver_data[key]
-
-            # Query DiskStatus for disk usage
-            disk_data = self._query_disk_status()
-            if disk_data:
-                health_data["metrics"]["disk"] = disk_data
-
-            # Query PVTGeodetic2 for position and accuracy
-            position_data = self._query_pvt_geodetic()
-            if position_data:
-                health_data["metrics"]["position"] = position_data
-
-            # Query ChannelStatus for satellite tracking
-            satellite_data = self._query_satellite_tracking()
-            if satellite_data:
-                health_data["metrics"]["satellites"] = satellite_data
-
-            # Query NTRIPClientStatus for RTK corrections
-            ntrip_client = self._query_ntrip_client_status()
-            if ntrip_client:
-                health_data["metrics"]["ntrip_client"] = ntrip_client
-
-            # Query NTRIPServerStatus for NTRIP caster
-            ntrip_server = self._query_ntrip_server_status()
-            if ntrip_server:
-                health_data["metrics"]["ntrip_server"] = ntrip_server
-
-            # Query ReceiverSetup for identity (model, firmware, serial, marker)
-            setup_data = self._query_receiver_setup()
-            if setup_data:
-                health_data["receiver_identity"] = setup_data
-
-            # Query logging sessions via ASCII command (lst, LogSession)
-            logging_data = self._query_logging_sessions()
-            if logging_data:
-                health_data["metrics"]["logging_sessions"] = logging_data
-
+            with self._single_session():
+                self._extract_into(health_data, port_status)
         except Exception as e:
             self.logger.error(f"Error extracting health data: {e}")
             health_data["error"] = str(e)
+        # 1 on a clean check; more means the session broke and was reopened.
+        health_data["data_quality"]["control_connections"] = (
+            self.connections_opened - opened_before
+        )
 
         if self._auth_failed and not health_data.get("metrics"):
             self.logger.warning(
@@ -332,6 +415,70 @@ class PolaRX5TCPExtractor:
             )
 
         return health_data
+
+    def _extract_into(
+        self, health_data: Dict[str, Any], port_status: Optional[Dict[str, Any]]
+    ) -> None:
+        """Run every query, filling ``health_data`` (see ``extract_health_data``)."""
+        if port_status is None:
+            port_status = self._check_port_status()
+        if port_status:
+            health_data["metrics"]["ports"] = port_status
+
+        # Query PowerStatus for voltage
+        power_data = self._query_power_status()
+        if power_data:
+            health_data["metrics"]["power"] = power_data
+
+        # Query ReceiverStatus for CPU, temperature, uptime
+        receiver_data = self._query_receiver_status()
+        if receiver_data:
+            if "cpu_load" in receiver_data:
+                health_data["metrics"]["cpu_load"] = receiver_data["cpu_load"]
+            if "temperature" in receiver_data:
+                health_data["metrics"]["temperature"] = receiver_data["temperature"]
+            if "uptime_seconds" in receiver_data:
+                health_data["metrics"]["uptime_seconds"] = receiver_data[
+                    "uptime_seconds"
+                ]
+            for key in ("rx_status", "rx_error", "ext_error", "receiver_errors"):
+                if key in receiver_data:
+                    health_data["metrics"][key] = receiver_data[key]
+
+        # Query DiskStatus for disk usage
+        disk_data = self._query_disk_status()
+        if disk_data:
+            health_data["metrics"]["disk"] = disk_data
+
+        # Query PVTGeodetic2 for position and accuracy
+        position_data = self._query_pvt_geodetic()
+        if position_data:
+            health_data["metrics"]["position"] = position_data
+
+        # Query ChannelStatus for satellite tracking
+        satellite_data = self._query_satellite_tracking()
+        if satellite_data:
+            health_data["metrics"]["satellites"] = satellite_data
+
+        # Query NTRIPClientStatus for RTK corrections
+        ntrip_client = self._query_ntrip_client_status()
+        if ntrip_client:
+            health_data["metrics"]["ntrip_client"] = ntrip_client
+
+        # Query NTRIPServerStatus for NTRIP caster
+        ntrip_server = self._query_ntrip_server_status()
+        if ntrip_server:
+            health_data["metrics"]["ntrip_server"] = ntrip_server
+
+        # Query ReceiverSetup for identity (model, firmware, serial, marker)
+        setup_data = self._query_receiver_setup()
+        if setup_data:
+            health_data["receiver_identity"] = setup_data
+
+        # Query logging sessions via ASCII command (lst, LogSession)
+        logging_data = self._query_logging_sessions()
+        if logging_data:
+            health_data["metrics"]["logging_sessions"] = logging_data
 
     def _query_power_status(self) -> Optional[Dict[str, Any]]:
         """Query PowerStatus SBF block for voltage info.
@@ -386,7 +533,7 @@ class PolaRX5TCPExtractor:
             # Block ID already verified in _send_sbf_request
             _, length = self._parse_sbf_header(sbf_data)
 
-            result = {}
+            result: Dict[str, Any] = {}
 
             # ReceiverStatus structure (56 bytes typical for PolaRX5):
             # Bytes 0-7: SBF header (sync, CRC, ID+Rev, Length)
@@ -552,11 +699,10 @@ class PolaRX5TCPExtractor:
             Raw SBF bytes for block 5902, or None if auth is required or failed.
         """
         sock = None
+        owned, broken = True, False
         try:
-            sock = self._open_socket()
-
-            prompt = sock.recv(1024)
-            conn_id = self._parse_connection_id(prompt)
+            # On a session that already logged in this is simply authenticated.
+            sock, conn_id, owned = self._acquire()
 
             cmd = f"esoc, {conn_id}, ReceiverSetup\n"
             sock.sendall(cmd.encode())
@@ -567,6 +713,9 @@ class PolaRX5TCPExtractor:
                 try:
                     sock.settimeout(0.5)
                     chunk = sock.recv(8192)
+                    if not chunk:  # peer closed: nothing more will come
+                        broken = True
+                        break
                     if chunk:
                         response += chunk
                         decoded = response.decode("utf-8", errors="ignore")
@@ -580,22 +729,26 @@ class PolaRX5TCPExtractor:
                             response, self.BLOCK_RECEIVER_SETUP
                         )
                         if result is not None:
+                            if not owned:
+                                self._await_esoc_prompt(
+                                    sock, response, conn_id, "ReceiverSetup"
+                                )
                             return result
+                        if self._esoc_answered(response, conn_id, "ReceiverSetup"):
+                            break
                 except TimeoutError:
-                    if response:
+                    # See _send_sbf_request: only our own reply ends the wait.
+                    if self._esoc_answered(response, conn_id, "ReceiverSetup"):
                         break
 
             return self._find_sbf_block(response, self.BLOCK_RECEIVER_SETUP)
 
         except Exception as e:
+            broken = True
             self.logger.debug(f"Unauthenticated ReceiverSetup query failed: {e}")
             return None
         finally:
-            if sock:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
+            self._release(sock, owned, broken)
 
     def _query_receiver_setup(self) -> Optional[Dict[str, Any]]:
         """Query ReceiverSetup SBF block (5902) for receiver identity.
@@ -913,10 +1066,23 @@ class PolaRX5TCPExtractor:
         return info
 
     def _send_ascii_command(self, command: str) -> Optional[str]:
+        """Send an ASCII command; see ``_send_ascii_command_once``.
+
+        A shared session that died BEFORE any reply byte arrived (the link
+        dropped between two queries) gets the query retried once on a fresh
+        connection — the per-query connections this replaced never lost it.
+        """
+        result = self._send_ascii_command_once(command)
+        if result is None and self._take_session_drop():
+            result = self._send_ascii_command_once(command)
+        return result
+
+    def _send_ascii_command_once(self, command: str) -> Optional[str]:
         """Send an ASCII command to the receiver and return text response.
 
-        Opens a new TCP connection, sends the command, collects the text
-        response until the prompt reappears or timeout, then closes.
+        Uses the health-check session when one is active, otherwise its own
+        connection. Collects the text response until the prompt that FOLLOWS
+        the command's echo appears, or timeout.
 
         Args:
             command: ASCII command string (e.g., 'lst, LogSession')
@@ -925,16 +1091,15 @@ class PolaRX5TCPExtractor:
             Response text or None on failure
         """
         sock = None
+        owned, broken = True, False
+        response = b""
+        echo = command.split(",")[0].strip()
         try:
-            sock = self._open_socket()
-
-            # Read initial prompt (e.g., "IP11>")
-            prompt = sock.recv(1024)
-            conn_id = self._parse_connection_id(prompt)
+            sock, conn_id, owned = self._acquire()
             self.logger.debug(f"ASCII command connection as {conn_id}")
 
-            # fw 5.7.0: authenticate before issuing any command
-            if not self._login(sock):
+            # fw 5.7.0: authenticate before issuing any command (once per session)
+            if not self._ensure_login(sock, owned):
                 return None
 
             # Send command
@@ -948,33 +1113,45 @@ class PolaRX5TCPExtractor:
                 try:
                     sock.settimeout(1.0)
                     chunk = sock.recv(8192)
+                    if not chunk:  # peer closed: nothing more will come
+                        broken = True
+                        break
                     if chunk:
                         response += chunk
 
-                        # Check if response ends with prompt (IPxx>)
+                        # Done at the prompt AFTER the echo: on a shared session a
+                        # stray prompt from the previous reply must not end it.
                         decoded = response.decode("utf-8", errors="ignore")
-                        if re.search(r"IP\d+>", decoded[-30:]):
+                        at = decoded.find(echo)
+                        if at >= 0 and re.search(r"IP\d+>", decoded[at:]):
                             break
                 except TimeoutError:
-                    if response:
+                    # A pause ends the wait only once OUR reply has started (or an
+                    # error came back): on a shared session the bytes held may be
+                    # the previous esoc's trailing text (live on ELDC/SEYD/HAFC).
+                    decoded = response.decode("utf-8", errors="ignore")
+                    if echo in decoded or "$E" in decoded:
                         break
 
             return response.decode("utf-8", errors="ignore")
 
         except TimeoutError:
+            broken = True
             self.logger.debug(f"Timeout sending ASCII command: {command}")
             return None
         except ConnectionRefusedError:
+            broken = True
             self.logger.debug(
                 f"Connection refused for ASCII command to {self.host}:{self.port}"
             )
             return None
         except Exception as e:
+            broken = True
             self.logger.debug(f"ASCII command '{command}' failed: {e}")
             return None
         finally:
-            if sock:
-                sock.close()
+            self._note_session_drop(sock, owned, broken, echo.encode() in response)
+            self._release(sock, owned, broken)
 
     def _query_disk_status(self) -> Optional[Dict[str, Any]]:
         """Query DiskStatus SBF block (4059) for disk usage.
@@ -1158,6 +1335,19 @@ class PolaRX5TCPExtractor:
     def _send_sbf_request(
         self, block_name: str, expected_block_id: Optional[int] = None
     ) -> Optional[bytes]:
+        """Request one SBF block; see ``_send_sbf_request_once``.
+
+        Retried once on a fresh connection when the shared session died before
+        any reply byte arrived (see ``_send_ascii_command``).
+        """
+        result = self._send_sbf_request_once(block_name, expected_block_id)
+        if result is None and self._take_session_drop():
+            result = self._send_sbf_request_once(block_name, expected_block_id)
+        return result
+
+    def _send_sbf_request_once(
+        self, block_name: str, expected_block_id: Optional[int] = None
+    ) -> Optional[bytes]:
         """Send SBF request and receive response.
 
         Args:
@@ -1172,15 +1362,14 @@ class PolaRX5TCPExtractor:
         if self._auth_failed:
             return None  # Auth known to be failing — suppress per-block warnings
         sock = None
+        owned, broken = True, False
+        response = b""
         try:
-            sock = self._open_socket()
+            # Session socket (drained) or a fresh one; conn id from the prompt.
+            sock, conn_id, owned = self._acquire()
 
-            # Read initial prompt to detect connection ID (e.g., "IP11>")
-            prompt = sock.recv(1024)
-            conn_id = self._parse_connection_id(prompt)
-
-            # fw 5.7.0: authenticate before issuing any command
-            if not self._login(sock):
+            # fw 5.7.0: authenticate before issuing any command (once per session)
+            if not self._ensure_login(sock, owned):
                 return None
 
             # Send SBF once request using detected connection ID
@@ -1197,6 +1386,9 @@ class PolaRX5TCPExtractor:
                 try:
                     sock.settimeout(0.5)
                     chunk = sock.recv(8192)
+                    if not chunk:  # peer closed: nothing more will come
+                        broken = True
+                        break
                     if chunk:
                         response += chunk
 
@@ -1204,22 +1396,29 @@ class PolaRX5TCPExtractor:
                         if expected_block_id is not None:
                             result = self._find_sbf_block(response, expected_block_id)
                             if result is not None:
+                                if not owned:
+                                    self._await_esoc_prompt(
+                                        sock, response, conn_id, block_name
+                                    )
                                 return result
                         else:
                             # No specific block, return first SBF found
                             sync_pos = response.find(b"$@")
                             if sync_pos >= 0:
                                 return response[sync_pos:]
+                        if self._esoc_answered(response, conn_id, block_name):
+                            break  # our reply is complete and the block wasn't in it
                 except TimeoutError:
-                    # On receivers without continuous output, timeout means no more data
-                    if len(response) == 0:
-                        continue  # Keep waiting if we haven't received anything yet
-                    # If we've received data but no more coming, check what we have
+                    # A pause proves nothing: the block follows at the next epoch
+                    # (measured 0.3-1.1 s), and on a shared session the bytes we
+                    # hold may be the previous request's trailing reply text.
+                    # Stop early only once THIS request has been answered.
                     if expected_block_id is None:
                         sync_pos = response.find(b"$@")
                         if sync_pos >= 0:
                             return response[sync_pos:]
-                    break
+                    if self._esoc_answered(response, conn_id, block_name):
+                        break
 
             # Final check of accumulated data
             if expected_block_id is not None:
@@ -1248,17 +1447,68 @@ class PolaRX5TCPExtractor:
             return None
 
         except TimeoutError:
+            broken = True
             self.logger.error(f"Timeout querying {block_name}")
             return None
         except ConnectionRefusedError:
+            broken = True
             self.logger.error(f"Connection refused to {self.host}:{self.port}")
             return None
         except Exception as e:
+            broken = True
             self.logger.error(f"Error querying {block_name}: {e}")
             return None
         finally:
-            if sock:
-                sock.close()
+            # Answered = this request's block or its own echo arrived; the
+            # previous request's trailing text does not count.
+            self._note_session_drop(
+                sock,
+                owned,
+                broken,
+                b"$@" in response or f", {block_name}".encode() in response,
+            )
+            self._release(sock, owned, broken)
+
+    def _await_esoc_prompt(
+        self, sock: socket.socket, response: bytes, conn_id: str, block_name: str
+    ) -> None:
+        """On a shared session, read on until this esoc's prompt has arrived.
+
+        The block comes before the ``$R: esoc`` text and prompt (up to ~0.4 s
+        later). A command sent in that gap was sometimes DROPPED by the
+        receiver — live on SEYD, getLogSession then got no reply at all. So the
+        next command goes out only once the receiver is back at its prompt.
+        Bounded; a missing prompt costs at most ``ESOC_PROMPT_WAIT_S``.
+        """
+        deadline = time.monotonic() + self.ESOC_PROMPT_WAIT_S
+        while not self._esoc_answered(response, conn_id, block_name):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            sock.settimeout(min(0.5, remaining))
+            try:
+                chunk = sock.recv(8192)
+            except TimeoutError:
+                continue
+            if not chunk:
+                return
+            response += chunk
+
+    @staticmethod
+    def _esoc_answered(response: bytes, conn_id: str, block_name: str) -> bool:
+        """True once the reply to ``esoc, <conn>, <block>`` has fully arrived.
+
+        Measured on fw 5.5/5.6 (SEYD, GRVV 2026-11-30): the SBF block comes
+        FIRST, then ``$R: esoc, IP10, PowerStatus`` / ``SBFOnce, ...`` and the
+        prompt, sometimes 0.3 s later. So the echo for THIS block followed by a
+        prompt means the receiver has said all it will; an error reply
+        (``$E``, e.g. "Not authorized") means the same.
+        """
+        text = response.decode("utf-8", errors="ignore")
+        if "$E" in text:
+            return True
+        at = text.find(f"esoc, {conn_id}, {block_name}")
+        return at >= 0 and re.search(r"IP\d+>", text[at:]) is not None
 
     def _find_sbf_block(self, data: bytes, expected_block_id: int) -> Optional[bytes]:
         """Scan data for a specific SBF block ID.
@@ -1505,7 +1755,7 @@ class PolaRX5TCPExtractor:
             Dictionary with port status for each configured port.
             Status values: 'open', 'timeout', 'refused', 'error'
         """
-        port_status = {}
+        port_status: Dict[str, Any] = {}
         all_ok = True
 
         for name, port_num in self.port_config.items():
