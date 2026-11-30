@@ -71,6 +71,28 @@ def reply_complete(buf: bytes) -> bool:
     return reply_end(buf.decode("utf-8", errors="ignore")) is not None
 
 
+def parse_elevation_mask(resp: str, kind: str = "Tracking") -> Optional[float]:
+    """Elevation mask (degrees) from a ``getElevationMask`` reply.
+
+    The reply carries both masks (live, fw 5.5)::
+
+        $R: getElevationMask
+          ElevationMask, Tracking, 0
+          ElevationMask, PVT, 0
+
+    ``kind`` picks ``Tracking`` (the site-log cutoff: satellites below it are
+    not tracked at all) or ``PVT``. ``None`` when absent or unparsable.
+    """
+    for line in (resp or "").splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) >= 3 and parts[0] == "ElevationMask" and parts[1] == kind:
+            try:
+                return float(parts[2])
+            except ValueError:
+                return None
+    return None
+
+
 def drain_pending(sock: socket.socket) -> bytes:
     """Read and return whatever is already buffered, without blocking.
 

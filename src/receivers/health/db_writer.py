@@ -441,6 +441,9 @@ class HealthDatabaseWriter:
                 self._write_health_summary(
                     station_id, timestamp, overall_status, ports, status_details
                 )
+                self._write_elevation_mask(
+                    station_id, timestamp, metrics.get("elevation_mask")
+                )
 
             self._conn.commit()
             self.logger.debug(f"Wrote health data for {station_id} at {timestamp}")
@@ -814,6 +817,35 @@ class HealthDatabaseWriter:
                     raise
         except Exception as e:
             self.logger.debug(f"block_health_summary write failed: {e}")
+
+    def _write_elevation_mask(
+        self, sid: str, ts: datetime, mask: Optional[Dict[str, Any]]
+    ) -> None:
+        """Store the tracking elevation mask on this check's summary row.
+
+        A separate UPDATE in its own savepoint, so a database without migration
+        081's column (code deployed first) loses only this value, never the
+        summary row. ``None`` (receiver can't report it) writes nothing.
+        """
+        if not isinstance(mask, dict) or mask.get("tracking_deg") is None:
+            return
+        if self._conn is None:
+            return
+        try:
+            with self._conn.cursor() as cur:
+                cur.execute("SAVEPOINT elevation_mask")
+                try:
+                    cur.execute(
+                        "UPDATE block_health_summary SET elevation_mask_deg = %s"
+                        " WHERE sid = %s AND ts = %s",
+                        (float(mask["tracking_deg"]), sid, ts),
+                    )
+                    cur.execute("RELEASE SAVEPOINT elevation_mask")
+                except Exception:
+                    cur.execute("ROLLBACK TO SAVEPOINT elevation_mask")
+                    raise
+        except Exception as e:
+            self.logger.debug(f"elevation_mask_deg write failed: {e}")
 
     def _build_status_details(
         self,

@@ -36,6 +36,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from ..septentrio.tcp_client import parse_elevation_mask  # noqa: F401 (re-export)
+
 # ---------------------------------------------------------------------------
 # Manifest
 # ---------------------------------------------------------------------------
@@ -692,18 +694,6 @@ def _probe_elevation_cutoff(host: str, port: int) -> Optional[float]:
         return value
     except Exception:  # noqa: BLE001 — optional, the renderer defaults to 0
         return None
-
-
-def parse_elevation_mask(resp: str) -> Optional[float]:
-    """``ElevationMask, Tracking, 5`` → 5.0 (``None`` when absent)."""
-    for line in (resp or "").splitlines():
-        parts = [p.strip() for p in line.split(",")]
-        if len(parts) >= 3 and parts[0] == "ElevationMask" and parts[1] == "Tracking":
-            try:
-                return float(parts[2])
-            except ValueError:
-                return None
-    return None
 
 
 def _probe_position(host: str, port: int) -> Optional[Tuple[float, float, float]]:

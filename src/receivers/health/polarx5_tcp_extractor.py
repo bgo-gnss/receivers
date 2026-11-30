@@ -32,7 +32,7 @@ from datetime import UTC, datetime, timezone
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from ..septentrio.fw_policy import firmware_requires_auth, should_attempt_login
-from ..septentrio.tcp_client import drain_or_eof
+from ..septentrio.tcp_client import drain_or_eof, parse_elevation_mask
 from .metrics import MetricChecker, load_thresholds
 
 #: Backwards-compatible alias. The policy now lives in
@@ -480,6 +480,11 @@ class PolaRX5TCPExtractor:
         if logging_data:
             health_data["metrics"]["logging_sessions"] = logging_data
 
+        # Elevation masks (site-log §3 cutoff). No "status": a setting, not health.
+        mask = self._query_elevation_mask()
+        if mask:
+            health_data["metrics"]["elevation_mask"] = mask
+
     def _query_power_status(self) -> Optional[Dict[str, Any]]:
         """Query PowerStatus SBF block for voltage info.
 
@@ -877,6 +882,23 @@ class PolaRX5TCPExtractor:
             return None
 
         return self._parse_log_session_response(response)
+
+    def _query_elevation_mask(self) -> Optional[Dict[str, Any]]:
+        """Tracking and PVT elevation masks via ``getElevationMask``.
+
+        Returns ``{"tracking_deg": 0.0, "pvt_deg": 0.0, "source": ...}`` or
+        ``None``. Deliberately carries no ``status``: the mask is configuration,
+        so it never moves the overall health status.
+        """
+        response = self._send_ascii_command("getElevationMask")
+        tracking = parse_elevation_mask(response or "", "Tracking")
+        if tracking is None:
+            return None
+        return {
+            "tracking_deg": tracking,
+            "pvt_deg": parse_elevation_mask(response or "", "PVT"),
+            "source": "getElevationMask",
+        }
 
     def _parse_log_session_response(self, response: str) -> Optional[Dict[str, Any]]:
         """Parse getLogSession response to extract active sessions.
