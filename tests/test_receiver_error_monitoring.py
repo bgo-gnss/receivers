@@ -135,3 +135,13 @@ def test_status_details_names_the_flag():
     metrics = {"receiver_errors": receiver_error_metric(32, 0, 640)}
     details = w._build_status_details(metrics, "critical")
     assert "Receiver error: ANTENNA" in details
+
+
+def test_refused_port_hint_does_not_blame_the_forward_alone():
+    w = _writer()
+    metrics = {"ports": {"control": {"open": False, "detail": "refused"}}}
+    details = w._build_status_details(metrics, "warning")
+    # Grafana's Ports panel matches on "<NAME> refused" — the prefix must stay.
+    assert "CONTROL refused" in details
+    assert "receiver service down" in details
+    assert "port forward missing?" not in details

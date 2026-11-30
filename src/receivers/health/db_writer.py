@@ -911,8 +911,13 @@ class HealthDatabaseWriter:
                 if isinstance(port_info, dict) and not port_info.get("open", True):
                     detail = port_info.get("detail", "")
                     if detail == "refused":
+                        # A refusal through the router cannot tell the two causes
+                        # apart: SEYD/FAGD/GRVV (2026-11) had a correct forward and
+                        # a receiver whose service had stopped. Keep the
+                        # "<NAME> refused" prefix: Grafana matches on it.
                         problems.append(
-                            f"{name.upper()} refused (port forward missing?)"
+                            f"{name.upper()} refused "
+                            "(receiver service down or port forward missing)"
                         )
                     else:
                         problems.append(f"{name.upper()} down")
