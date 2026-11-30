@@ -29,6 +29,18 @@ from requests.auth import HTTPBasicAuth
 from .metrics import MetricChecker
 
 
+def parse_trimble_elevation_mask(text: Optional[str]) -> Optional[Dict[str, Any]]:
+    """Parse ``/prog/show?ElevationMask`` (``ElevationMask mask=0``)."""
+    m = re.search(r"^ElevationMask\s+mask=(-?\d+(?:\.\d+)?)", text or "", re.M)
+    if not m:
+        return None
+    return {
+        "tracking_deg": float(m.group(1)),
+        "pvt_deg": None,
+        "source": "prog/show?ElevationMask",
+    }
+
+
 class TrimbleHTTPExtractor:
     """Extract health data from Trimble receivers via /prog/show? HTTP API.
 
@@ -49,6 +61,7 @@ class TrimbleHTTPExtractor:
         "gpstime": "/prog/show?GpsTime",
         "refstation": "/prog/show?RefStation",
         "antenna": "/prog/show?Antenna",
+        "elevation_mask": "/prog/show?ElevationMask",
     }
 
     # NetRS uses different parameter format for voltage API
@@ -223,6 +236,14 @@ class TrimbleHTTPExtractor:
                     position_data = self._parse_position_from_pos_xml(pos_xml)
                     if position_data:
                         health_data["metrics"]["position"] = position_data
+
+        # Elevation mask (site-log §3 cutoff). Configuration, so no "status".
+        # NetR5 and some NetR9 firmware answer "ERROR: Unknown Command" -> None.
+        if has_prog_show:
+            mask = self._fetch_and_parse_elevation_mask()
+            if mask:
+                metrics_out: Dict[str, Any] = health_data["metrics"]  # type: ignore[assignment]
+                metrics_out["elevation_mask"] = mask
 
         # Fetch system info (serial, firmware)
         system_data = self._fetch_system_info()
@@ -472,6 +493,14 @@ class TrimbleHTTPExtractor:
         except Exception as e:
             self.logger.error(f"Error fetching {endpoint_name}: {e}")
             return None
+
+    def _fetch_and_parse_elevation_mask(self) -> Optional[Dict[str, Any]]:
+        """``ElevationMask mask=10`` -> ``{"tracking_deg": 10.0, ...}``.
+
+        Live 2026-11-30: NetRS (BLEI, FEDG) and NetR9 (ALFD, BLON) answer;
+        NetR5 (AKUR) and NetR9 ALHV reply "ERROR: Unknown Command" (HTTP 200).
+        """
+        return parse_trimble_elevation_mask(self._fetch_endpoint("elevation_mask"))
 
     def _fetch_and_parse_voltages(self) -> Optional[Dict[str, Any]]:
         """Fetch and parse voltage data.

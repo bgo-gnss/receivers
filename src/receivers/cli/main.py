@@ -1947,6 +1947,14 @@ def cmd_health_single(args, station_id: str, logger: logging.Logger) -> int:
                         hours = (seconds % 86400) // 3600
                         print(f"  uptime: {days}d {hours}h")
 
+                # Elevation mask (site-log §3 cutoff) — a setting, no status
+                mask = metrics.get("elevation_mask", {})
+                if mask and mask.get("tracking_deg") is not None:
+                    line = f"  elevation_mask: {mask['tracking_deg']:g}° tracking"
+                    if mask.get("pvt_deg") is not None:
+                        line += f", {mask['pvt_deg']:g}° PVT"
+                    print(line)
+
                 # System info (serial number, antenna)
                 system = metrics.get("system", {})
                 if system:
