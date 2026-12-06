@@ -9,6 +9,8 @@ import os
 from datetime import UTC, datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from .check_time import check_time
+
 # Type alias for psycopg2 connection (to avoid import at module level)
 Connection = Any
 
@@ -438,11 +440,14 @@ class HealthDatabaseWriter:
                 status_details = self._build_status_details(
                     metrics, overall_status, connection
                 )
+                # The verdict is about the check, so it takes the check time,
+                # not an SBF sample's epoch (see check_time).
+                checked_at = self._parse_timestamp(check_time(health_data))
                 self._write_health_summary(
-                    station_id, timestamp, overall_status, ports, status_details
+                    station_id, checked_at, overall_status, ports, status_details
                 )
                 self._write_elevation_mask(
-                    station_id, timestamp, metrics.get("elevation_mask")
+                    station_id, checked_at, metrics.get("elevation_mask")
                 )
 
             self._conn.commit()

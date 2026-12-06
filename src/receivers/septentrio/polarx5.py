@@ -3025,6 +3025,11 @@ class PolaRX5(BaseReceiver):
             try:
                 checker = ConnectionChecker(host, self.station_id)
                 ping_result = checker.check_ping(count=3, timeout=2)
+                if not ping_result.accessible:
+                    # One retry, as ConnectionChecker.check_connection_health
+                    # does: on a lossy cellular link three lost packets in a
+                    # row happen, and a failed ping is now a CRITICAL verdict.
+                    ping_result = checker.check_ping(count=5, timeout=2)
                 if ping_result.accessible:
                     connection_data["router_ping"] = {
                         "status": "ok",
@@ -3041,8 +3046,12 @@ class PolaRX5(BaseReceiver):
                         f"Router ping successful: {host} ({ping_result.response_time_ms:.1f}ms)"
                     )
                 else:
+                    # "critical", not "failed": build_health_status only knows
+                    # HealthStatus values and dropped "failed" as UNKNOWN, so an
+                    # unreachable station whose old status file decoded fine was
+                    # reported "healthy" (SVIE, 2026-12-06).
                     connection_data["router_ping"] = {
-                        "status": "failed",
+                        "status": "critical",
                         "host": host,
                         "accessible": False,
                         "error": ping_result.error_message or "ping failed",
@@ -3065,7 +3074,7 @@ class PolaRX5(BaseReceiver):
             if not ping_ok:
                 self.logger.debug(f"Ping failed for {host} — skipping port checks")
                 connection_data["tcp"] = {
-                    "status": "failed",
+                    "status": "critical",
                     "host": host,
                     "error": "ping failed - host unreachable",
                 }
