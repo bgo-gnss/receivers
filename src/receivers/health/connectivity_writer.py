@@ -22,6 +22,7 @@ import logging
 from datetime import UTC, datetime, timezone
 from typing import Any, Dict, Optional
 
+from .check_time import check_time
 from .database_factory import DatabaseConnectionFactory
 
 logger = logging.getLogger(__name__)
@@ -112,11 +113,11 @@ class ConnectivityWriter:
             return False
 
     def _extract_timestamp(self, health_data: Dict[str, Any]) -> datetime:
-        """Extract timestamp from health data.
+        """Return when the check ran, as a timezone-aware UTC datetime.
 
-        Tries health_data['timestamp'] first, falls back to UTC now.
-        This ensures ping/port timestamps align with power/receiver
-        timestamps written by HealthDatabaseWriter.
+        Ping and port rows describe the check, so they take the check time,
+        not the epoch of an SBF-sourced sample (see ``check_time``). On the
+        live path the two are the same. Falls back to UTC now.
 
         Args:
             health_data: Health data dictionary
@@ -124,7 +125,7 @@ class ConnectivityWriter:
         Returns:
             Timezone-aware datetime in UTC.
         """
-        ts = health_data.get("timestamp")
+        ts = check_time(health_data)
         if ts is None:
             return datetime.now(UTC)
 
