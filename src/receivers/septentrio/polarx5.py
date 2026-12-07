@@ -3,6 +3,7 @@
 import binascii
 import logging
 import os
+import select
 import time
 from datetime import UTC, datetime, timedelta, timezone
 from ftplib import FTP
@@ -37,6 +38,28 @@ from ..utils.performance_recorder import (
 from ..utils.session_parser import parse_session_parameters
 from ..utils.time_processor import TimeParameterProcessor
 from ..utils.yield_guard import build_yield_guard
+
+
+def readable_waiter(sock: Any) -> Callable[[float], bool]:
+    """Return ``wait(timeout_s) -> bool``: True once ``sock`` is readable.
+
+    Uses poll(), not select(). select() cannot watch a descriptor numbered
+    1024 or higher ("filedescriptor out of range in select()"), and the
+    scheduler routinely holds ~750 descriptors, more at the midnight burst.
+    About 150 FTP downloads a night failed that way until 2026-12-07.
+
+    Error and hang-up conditions also count as readable, so the caller's
+    ``recv`` surfaces them, as with select(). If the socket is closed under
+    us (the stall watchdog does this), poll reports it at once and ``recv``
+    raises, which the caller already handles.
+    """
+    poller = select.poll()
+    poller.register(sock, select.POLLIN | select.POLLPRI)
+
+    def wait(timeout_s: float) -> bool:
+        return bool(poller.poll(int(timeout_s * 1000)))
+
+    return wait
 
 
 def _safe_resume_offset(local_file, remote_file_size, logger):
@@ -2418,8 +2441,6 @@ class PolaRX5(BaseReceiver):
                     watchdog_thread.start()
 
                     try:
-                        import select
-
                         # Use transfercmd directly so we have access to the data socket
                         # Set short timeout on BOTH control and data sockets
                         ftp.timeout = self.data_transfer_timeout
@@ -2430,9 +2451,10 @@ class PolaRX5(BaseReceiver):
                         ftp.voidcmd("TYPE I")  # Set binary mode
                         conn = ftp.transfercmd(f"RETR {remote_file}", rest=offset)
                         data_socket[0] = conn  # Store for watchdog access
-                        conn.setblocking(False)  # Non-blocking for select()
+                        conn.setblocking(False)  # Non-blocking for the poll loop
+                        wait_readable = readable_waiter(conn)
 
-                        # Manual recv loop with select() for fast timeout
+                        # Manual recv loop with poll() for fast timeout
                         while True:
                             # Check if watchdog killed us
                             if watchdog_killed[0]:
@@ -2440,10 +2462,8 @@ class PolaRX5(BaseReceiver):
                                     f"No data received within {watchdog_effective_timeout:.0f}s - connection killed by watchdog"
                                 )
 
-                            # Use select with short timeout to poll socket
-                            ready, _, _ = select.select([conn], [], [], 0.5)
-
-                            if ready:
+                            # Short poll so the watchdog flag is seen quickly
+                            if wait_readable(0.5):
                                 try:
                                     chunk = conn.recv(8192)
                                 except (OSError, ConnectionError):
