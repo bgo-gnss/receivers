@@ -1406,8 +1406,12 @@ def _status_check_job(
             try:
                 from ..health.db_writer import HealthDatabaseWriter
 
-                writer = HealthDatabaseWriter()
-                db_success = writer.write_health_data(health_data)
+                # Closed on exit: an unclosed writer holds a primary + mirror
+                # connection until the garbage collector gets to it (up to
+                # ~20 min seen). At ~180 checks per 5 min that kept ~70 idle
+                # pairs, ~150 descriptors, open in the scheduler.
+                with HealthDatabaseWriter() as writer:
+                    db_success = writer.write_health_data(health_data)
                 if db_success:
                     logger.debug(f"Health data written to database for {station_id}")
                     # Also write ping and port status for Grafana dashboard
