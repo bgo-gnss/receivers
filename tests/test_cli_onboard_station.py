@@ -1375,3 +1375,53 @@ def test_cutoff_probe_retries_a_lost_reply(monkeypatch):
 
     monkeypatch.setattr(tcp_client, "PolaRX5TCPClient", FakeClient)
     assert mod._probe_elevation_cutoff("10.0.0.1", 28784) == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Position chain (SVHC 2026-12-10: the probe returned 0/0/0 and the plan
+# carried it into add-tos-station, lfile. and station_coord.xyz)
+# ---------------------------------------------------------------------------
+
+
+def _without_coords(orchestrated):
+    for k in ("lat", "lon", "height"):
+        orchestrated.state["manifest"].pop(k)
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_no_position_anywhere_refuses_before_any_write(orchestrated, apply):
+    _without_coords(orchestrated)  # and the fixture's probe returns None
+    assert orchestrated.go(apply=apply) == 2
+    assert orchestrated.calls == []
+    assert orchestrated.journal() is None
+
+
+def test_probed_position_is_passed_as_provisional(orchestrated, monkeypatch):
+    from receivers.cli import onboard_station as mod
+
+    _without_coords(orchestrated)
+    monkeypatch.setattr(
+        mod, "_probe_position", lambda *a: (63.99896505, -16.84019192, 564.808, "pvt")
+    )
+    assert orchestrated.go(apply=True) == 0
+    station = orchestrated.calls[0][1]
+    assert station[0] == "add-tos-station"
+    assert _flag(station, "--lat") == "63.99896505"
+    assert "--coords-provisional" in station
+    j = orchestrated.journal()
+    assert j.position == [63.99896505, -16.84019192, 564.808]
+    assert j.position_provisional is True
+
+
+def test_manifest_position_is_not_provisional(orchestrated):
+    assert orchestrated.go(apply=True) == 0
+    assert "--coords-provisional" not in orchestrated.calls[0][1]
+    assert orchestrated.journal().position_provisional is False
+
+
+def test_manifest_zero_position_is_refused(tmp_path):
+    path = _write_manifest(
+        tmp_path, "station_id: GRNV\nname: Grenivík\nlat: 0\nlon: 0\nheight: 0\n"
+    )
+    with pytest.raises(ValueError, match="empty static slot"):
+        load_manifest(path)

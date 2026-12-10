@@ -61,6 +61,9 @@ class Journal:
     start: str
     serial: str = ""
     position: Optional[List[float]] = None
+    #: True when ``position`` is a receiver fix, not a survey. Optional with a
+    #: default so journals written before it existed still load.
+    position_provisional: bool = False
     #: Probed receiver tracking mask (deg); None = not probed.
     elevation_cutoff: Optional[float] = None
     #: step key → {"argv": [...], "at": iso, "by_hand": bool}

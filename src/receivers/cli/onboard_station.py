@@ -351,6 +351,11 @@ def _type_errors(data: Dict[str, Any]) -> List[str]:
             "lat/lon/height go together: give all three surveyed values or none "
             "(a partial set used to be silently overwritten by the receiver probe)"
         )
+    elif data.get("lat") == 0.0 and data.get("lon") == 0.0:
+        errors.append(
+            "lat/lon are 0/0 — that is a receiver's empty static slot, not a "
+            "position; give the real coordinates or leave them out"
+        )
     return errors
 
 
@@ -696,14 +701,15 @@ def _probe_elevation_cutoff(host: str, port: int) -> Optional[float]:
         return None
 
 
-def _probe_position(host: str, port: int) -> Optional[Tuple[float, float, float]]:
-    """Receiver static position (lat, lon, height) via ``getStaticPosGeodetic``.
+def _probe_position(host: str, port: int) -> Optional[Tuple[float, float, float, str]]:
+    """Receiver position ``(lat, lon, height, source)`` — see
+    :func:`receivers.cfg.probe.read_receiver_position`. Never raises.
 
-    The live PVTGeodetic SBF block (4007) is empty until the receiver holds a
-    position fix; the web UI's coordinates come from the STATIC position, which
-    ``getStaticPosGeodetic`` returns as plain ASCII (no SBF decode). Never raises.
+    ``source`` is ``"static"`` or ``"pvt"``; either way it is a receiver
+    estimate (metre-level), never a survey.
     """
     try:
+        from ..cfg.probe import read_receiver_position
         from ..config.receivers_config import get_receivers_config
         from ..septentrio.tcp_client import PolaRX5TCPClient
 
@@ -720,17 +726,11 @@ def _probe_position(host: str, port: int) -> Optional[Tuple[float, float, float]
         if not client.connect():
             return None
         try:
-            resp = client.send_command("getStaticPosGeodetic", wait_time=0.8)
+            return read_receiver_position(client)
         finally:
             client.disconnect()
-        for line in resp.splitlines():
-            if line.strip().startswith("StaticPosGeodetic"):
-                parts = [p.strip() for p in line.split(",")]
-                if len(parts) >= 5:
-                    return (float(parts[2]), float(parts[3]), float(parts[4]))
     except Exception:  # noqa: BLE001 — position is optional, coords fall back
         return None
-    return None
 
 
 def derive_start_time(
@@ -843,11 +843,14 @@ def build_plan(
     start: str,
     dry_run: bool,
     elevation_cutoff: Optional[float] = None,
+    coords_provisional: bool = False,
 ) -> List[Step]:
     """Build the ordered step list from the manifest + probed serial.
 
     ``elevation_cutoff`` is the PROBED tracking mask; ``receiver.
-    elevation_cutoff`` in the manifest overrides it.
+    elevation_cutoff`` in the manifest overrides it. ``coords_provisional``
+    marks lat/lon/height as a receiver fix, so add-tos-station does not label
+    them surveyed.
     """
     sid = m["station_id"].upper()
     rx = m.get("receiver") or {}
@@ -884,6 +887,8 @@ def build_plan(
     for flag, key in (("--lat", "lat"), ("--lon", "lon"), ("--height", "height")):
         if m.get(key) is not None:
             argv += [flag, str(m[key])]
+    if coords_provisional and _have_coords(m):
+        argv += ["--coords-provisional"]
     if m.get("site_name"):
         argv += ["--site-name", m["site_name"]]
     if m.get("continuity"):
@@ -1465,6 +1470,8 @@ def onboard_station(args: argparse.Namespace) -> int:
 
     serial: Optional[str] = None
     uptime_s: Optional[int] = None
+    #: lat/lon/height came from the receiver, not the manifest (a survey).
+    coords_provisional = False
     cutoff: Optional[float] = None
     parser: Optional[argparse.ArgumentParser] = None
     pf_step = _port_forward_step(m, dry_run)
@@ -1478,6 +1485,7 @@ def onboard_station(args: argparse.Namespace) -> int:
         cutoff = journal.elevation_cutoff
         if not _have_coords(m) and journal.position:
             m["lat"], m["lon"], m["height"] = journal.position
+            coords_provisional = journal.position_provisional
         start, provenance = journal.start, f"resumed from {journal.path}"
         pf_step = None  # additive-only, and the first run already ran it
     else:
@@ -1527,10 +1535,11 @@ def onboard_station(args: argparse.Namespace) -> int:
                 if not _have_coords(m):
                     pos = _probe_position(str(rx_probe), int(rx_port or 28784))
                     if pos:
-                        m["lat"], m["lon"], m["height"] = pos
+                        m["lat"], m["lon"], m["height"] = pos[:3]
+                        coords_provisional = True
                         say(
-                            f"↳ position (static): lat={pos[0]:.9f} "
-                            f"lon={pos[1]:.9f} height={pos[2]:.4f}"
+                            f"↳ position (receiver {pos[3]} fix, provisional): "
+                            f"lat={pos[0]:.9f} lon={pos[1]:.9f} height={pos[2]:.4f}"
                         )
 
         start, provenance = derive_start_time(
@@ -1545,9 +1554,20 @@ def onboard_station(args: argparse.Namespace) -> int:
         warn("⚠️  antenna.serial missing — antenna install step will be skipped")
     if mon.get("height") is None:
         warn("⚠️  monument.height missing — monument step will be skipped")
-    if not _have_coords(m):
+    if not _have_coords(m) and not station_written:
+        # Refuse BEFORE any TOS write: without a position the plan would
+        # register the station (an undeletable land site) with whatever the
+        # probe left behind — on SVHC that was 0°N 0°E.
         warn(
-            "⚠️  no surveyed coordinates — using receiver PVT fix (metre-level, provisional)"
+            "❌ no position: the manifest has no lat/lon/height and the receiver "
+            "gave neither a static position nor a PVT fix.\n"
+            "   Add lat/lon/height (ellipsoidal) to the manifest. Nothing was written."
+        )
+        return 2
+    if coords_provisional:
+        warn(
+            "⚠️  no surveyed coordinates — using the receiver's own fix "
+            "(metre-level, provisional; replace when surveyed)"
         )
     geo = m.get("geology") or {}
     # fracture_spacing has no catalog default: absent, §1 keeps its hint text.
@@ -1569,7 +1589,14 @@ def onboard_station(args: argparse.Namespace) -> int:
         )
 
     # ---- Build the plan --------------------------------------------------
-    plan = build_plan(m, serial or "", start, dry_run, elevation_cutoff=cutoff)
+    plan = build_plan(
+        m,
+        serial or "",
+        start,
+        dry_run,
+        elevation_cutoff=cutoff,
+        coords_provisional=coords_provisional,
+    )
     if dry_run and pf_step:
         plan = [pf_step] + plan
     by_key = {s.key: s for s in plan}
@@ -1666,6 +1693,7 @@ def onboard_station(args: argparse.Namespace) -> int:
                 if _have_coords(m)
                 else None
             ),
+            position_provisional=coords_provisional,
         )
         journal.save()
     for key in mark_done:
