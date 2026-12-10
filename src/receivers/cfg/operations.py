@@ -3697,6 +3697,7 @@ def replace_modem(
     dry_run: bool = True,
     writer: Optional[TOSWriter] = None,
     cfg_path: Optional[Path] = None,
+    skip_vitjun: bool = False,
 ) -> OperationResult:
     """Swap a station's GSM modem/router in TOS (Pattern-2) + stations.cfg.
 
@@ -3818,23 +3819,27 @@ def replace_modem(
     result.tos_changes["new_modem_create"] = created
     result.tos_changes["new_modem_join"] = join
 
-    # 3: vitjun on the station.
-    old_label = (old_serial or "?") if old_id is not None else None
-    work = vitjun or (
-        f"Skipt um router/modem: {old_label} → {new_model} {new_serial}"
-        if old_label
-        else f"Settur upp router/modem: {new_model} {new_serial}"
-    )
-    vit = w.add_maintenance_visit(
-        station_eid,
-        start_time=eff_date,
-        maintenance_type="on_site",
-        participants=participants,
-        reasons=["change"],
-        work=work,
-    )
-    result.tos_changes["vitjun"] = vit
-    result.vitjun_id = vit.get("id_maintenance")
+    # 3: vitjun on the station — unless the caller records the visit itself
+    # (onboard-station writes ONE install visit for every device).
+    if skip_vitjun:
+        result.tos_changes["vitjun"] = None
+    else:
+        old_label = (old_serial or "?") if old_id is not None else None
+        work = vitjun or (
+            f"Skipt um router/modem: {old_label} → {new_model} {new_serial}"
+            if old_label
+            else f"Settur upp router/modem: {new_model} {new_serial}"
+        )
+        vit = w.add_maintenance_visit(
+            station_eid,
+            start_time=eff_date,
+            maintenance_type="on_site",
+            participants=participants,
+            reasons=["change"],
+            work=work,
+        )
+        result.tos_changes["vitjun"] = vit
+        result.vitjun_id = vit.get("id_maintenance")
 
     # 4: stations.cfg router_type (only when given; IP is the SIM's job).
     if new_router_type and not dry_run:

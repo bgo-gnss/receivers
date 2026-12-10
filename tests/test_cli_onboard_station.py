@@ -180,6 +180,7 @@ def test_build_plan_full_sequence():
         "monument foundation depth (site log §1)",
         "monument inscription (site log §1)",
         "monument marker description (site log §1)",
+        "install visit",
     ]
     # Every write-capable step commits in apply mode.
     for step in plan:
@@ -212,8 +213,8 @@ def test_build_plan_shares_one_install_instant():
             if flag in step.argv:
                 assert _flag(step.argv, flag) == START, step.title
                 dated += 1
-    # station, intake, receiver, antenna, radome, monument, modem, SIM
-    assert dated == 8
+    # station, intake, receiver, antenna, radome, monument, modem, SIM, visit
+    assert dated == 9
 
 
 def test_antenna_step_never_infers_the_radome():
@@ -401,6 +402,8 @@ class FakeLookup:
             ("antenna", "0015"): _entity(100, model="SEPVC6150L"),
             ("radome", "A0390"): _entity(101, model="SCIS"),
         }
+        #: station id_entity → vitjun records (flat TOS-UI shape)
+        self.visit_rows: dict = {}
         self.parents = {100: self.WAREHOUSE, 101: self.WAREHOUSE}
         self.fail = False
 
@@ -429,6 +432,10 @@ class FakeLookup:
     def open_parent(self, eid):
         self._check()
         return self.parents.get(eid)
+
+    def visits(self, eid):
+        self._check()
+        return list(self.visit_rows.get(eid, []))
 
     def install(self, subtype, serial, eid, station_eid=500):
         """Put a device in TOS and join it to ``station_eid``."""
@@ -1657,3 +1664,132 @@ def test_dry_run_notes_get_the_probed_marker_and_the_install_epoch(
     out = capsys.readouterr().out
     assert "setMarkerParameters" not in out
     assert "2026.9000 NEED TO UPDATE" in out
+
+
+# ---------------------------------------------------------------------------
+# One install visit (SVHC 2026-12-10: 6019 from the receiver move with only
+# the default participant, 6020 from replace-modem with none)
+# ---------------------------------------------------------------------------
+
+VISIT_TITLES_THAT_USED_TO_WRITE_ONE = (
+    "receiver install",
+    "antenna install",
+    "radome install (site log §4)",
+    "router (modem)",
+    "SIM",
+)
+
+
+def test_device_steps_write_no_visit_of_their_own():
+    by_title = {s.title: s for s in _full_plan()}
+    for title in VISIT_TITLES_THAT_USED_TO_WRITE_ONE:
+        assert "--no-vitjun" in by_title[title].argv, title
+
+
+def test_one_install_visit_last_with_participants_and_instant():
+    import copy
+
+    m = copy.deepcopy(FULL_MANIFEST)
+    m["participants"] = "bgo@vedur.is,jbf@vedur.is"
+    plan = build_plan(m, "4108674", START, False, elevation_cutoff=0.0)
+    visits = [s for s in plan if s.argv and s.argv[0] == "visit"]
+    assert len(visits) == 1 and plan[-1] is visits[0]
+    argv = visits[0].argv
+    assert _flag(argv, "--station") == "GRNV"
+    assert _flag(argv, "--work") == "Station GRNV install"
+    assert _flag(argv, "--date") == START
+    assert _flag(argv, "--participants") == "bgo@vedur.is,jbf@vedur.is"
+    assert _flag(argv, "--type") == "onsite"
+    assert _flag(argv, "--reason") == "change"
+    comment = _flag(argv, "--comment")
+    assert "4108674" in comment and "0015" in comment and "A0390" in comment
+
+
+def test_visit_argv_parses_through_the_real_cfg_parser():
+    """The argv must be accepted by `cfg visit` itself (a flag typo would only
+    surface at the END of a real run, after every device was written)."""
+    from receivers.cli import onboard_station as mod
+
+    visit = _full_plan()[-1]
+    ns = mod._build_cfg_parser().parse_args(["cfg", *visit.argv])
+    assert ns.station == "GRNV" and ns.work == "Station GRNV install"
+    assert ns.no_dry_run is True
+
+
+def test_replace_modem_accepts_no_vitjun():
+    from receivers.cli import onboard_station as mod
+
+    ns = mod._build_cfg_parser().parse_args(
+        ["cfg", "replace-modem", "--station", "GRNV", "--no-vitjun"]
+    )
+    assert ns.no_vitjun is True
+
+
+def test_replace_modem_cli_passes_no_vitjun_through(monkeypatch):
+    """The CLI flag must reach ops.replace_modem as skip_vitjun=True."""
+    from receivers.cfg import operations as ops
+    from receivers.cli import cfg as cfgmod
+    from receivers.cli import onboard_station as mod
+
+    seen = {}
+
+    def fake(station_id, **kw):
+        seen.update(kw)
+        raise ops.CfgOperationError("stop here")
+
+    monkeypatch.setattr(ops, "replace_modem", fake)
+    ns = mod._build_cfg_parser().parse_args(
+        [
+            "cfg",
+            "replace-modem",
+            "--station",
+            "GRNV",
+            "--new-serial",
+            "6224E2844118",
+            "--new-model",
+            "Milesight UR32L",
+            "--no-vitjun",
+        ]
+    )
+    assert cfgmod.cmd_cfg_replace_modem(ns) == 1
+    assert seen.get("skip_vitjun") is True
+
+
+def test_resume_marks_an_already_written_visit_done(orchestrated):
+    o = orchestrated
+    o.state["fail_at"] = len([s for s in _full_plan() if s.argv])  # the visit
+    assert o.go(apply=True) == 1
+    assert o.journal().failed == "install-visit"
+    o.look.gps["GRNV"] = 500
+    o.look.visit_rows[500] = [
+        {"id": 7001, "work": "Station GRNV install", "start_time": START}
+    ]
+    o.state["fail_at"] = None
+    n = len(o.calls)
+    assert o.go(apply=True, resume=True) == 0
+    assert all(argv[0] != "visit" for _, argv in o.calls[n:])
+    assert o.journal().complete
+
+
+def test_resume_refuses_over_a_half_written_visit(orchestrated, capsys):
+    o = orchestrated
+    o.state["fail_at"] = len([s for s in _full_plan() if s.argv])
+    assert o.go(apply=True) == 1
+    o.look.gps["GRNV"] = 500
+    o.look.visit_rows[500] = [{"id": 7002, "work": None, "start_time": START}]
+    o.state["fail_at"] = None
+    n = len(o.calls)
+    assert o.go(apply=True, resume=True) == 1
+    assert o.calls[n:] == []
+    assert "visit --id 7002" in capsys.readouterr().err
+
+
+def test_resume_reruns_the_visit_when_none_was_written(orchestrated):
+    o = orchestrated
+    o.state["fail_at"] = len([s for s in _full_plan() if s.argv])
+    assert o.go(apply=True) == 1
+    o.look.gps["GRNV"] = 500
+    o.state["fail_at"] = None
+    n = len(o.calls)
+    assert o.go(apply=True, resume=True) == 0
+    assert [a[0] for _, a in o.calls[n:]] == ["visit"]
