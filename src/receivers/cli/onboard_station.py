@@ -203,7 +203,7 @@ router:
   # discover_phone_via: VFLS   # optional: discover the SIM's MSISDN via another station's inbox
 
 # acquisition_mode: download   # optional (download | stream)
-# participants: bgo@vedur.is  # optional; vitjun participant(s), default bgo@vedur.is
+# participants: [bgo@vedur.is, jbf@vedur.is]  # optional; vitjun participants (list or comma string), default bgo@vedur.is
 # regional_area: north        # optional; station_areas.yaml area for the Grafana map
 # station_plate: NOAM         # tectonic plate (NOAM|EURA): TOS tectonic_plate (site log §2)
 #                              #   + yang's station-plate; omitted → site log says UNKNOWN
@@ -330,6 +330,26 @@ def _type_errors(data: Dict[str, Any]) -> List[str]:
         except (TypeError, ValueError):
             errors.append(f"{label} must be a number, got {value!r}")
 
+    # participants: a YAML list or a comma string → ONE comma string, which is
+    # what every sub-verb's --participants takes. A raw list used to reach the
+    # argv and crash the first device step — after step 1 had created the
+    # undeletable land site.
+    pp = data.get("participants")
+    if pp is not None:
+        items = pp if isinstance(pp, list) else str(pp).split(",")
+        if not all(isinstance(x, str) for x in items):
+            errors.append(f"participants must be e-mail addresses, got {pp!r}")
+        else:
+            emails = [x.strip() for x in items if x.strip()]
+            bad = [x for x in emails if "@" not in x]
+            if not emails or bad:
+                errors.append(
+                    "participants must be e-mail addresses (list or comma "
+                    f"string), got {bad or pp!r}"
+                )
+            else:
+                data["participants"] = ",".join(emails)
+
     ds = data.get("date_start")
     if ds is not None:
         # YAML turns an unquoted 2026-11-24 into a date/datetime. That one is
@@ -350,6 +370,11 @@ def _type_errors(data: Dict[str, Any]) -> List[str]:
         errors.append(
             "lat/lon/height go together: give all three surveyed values or none "
             "(a partial set used to be silently overwritten by the receiver probe)"
+        )
+    elif data.get("lat") == 0.0 and data.get("lon") == 0.0:
+        errors.append(
+            "lat/lon are 0/0 — that is a receiver's empty static slot, not a "
+            "position; give the real coordinates or leave them out"
         )
     return errors
 
@@ -696,14 +721,15 @@ def _probe_elevation_cutoff(host: str, port: int) -> Optional[float]:
         return None
 
 
-def _probe_position(host: str, port: int) -> Optional[Tuple[float, float, float]]:
-    """Receiver static position (lat, lon, height) via ``getStaticPosGeodetic``.
+def _probe_position(host: str, port: int) -> Optional[Tuple[float, float, float, str]]:
+    """Receiver position ``(lat, lon, height, source)`` — see
+    :func:`receivers.cfg.probe.read_receiver_position`. Never raises.
 
-    The live PVTGeodetic SBF block (4007) is empty until the receiver holds a
-    position fix; the web UI's coordinates come from the STATIC position, which
-    ``getStaticPosGeodetic`` returns as plain ASCII (no SBF decode). Never raises.
+    ``source`` is ``"static"`` or ``"pvt"``; either way it is a receiver
+    estimate (metre-level), never a survey.
     """
     try:
+        from ..cfg.probe import read_receiver_position
         from ..config.receivers_config import get_receivers_config
         from ..septentrio.tcp_client import PolaRX5TCPClient
 
@@ -720,17 +746,11 @@ def _probe_position(host: str, port: int) -> Optional[Tuple[float, float, float]
         if not client.connect():
             return None
         try:
-            resp = client.send_command("getStaticPosGeodetic", wait_time=0.8)
+            return read_receiver_position(client)
         finally:
             client.disconnect()
-        for line in resp.splitlines():
-            if line.strip().startswith("StaticPosGeodetic"):
-                parts = [p.strip() for p in line.split(",")]
-                if len(parts) >= 5:
-                    return (float(parts[2]), float(parts[3]), float(parts[4]))
     except Exception:  # noqa: BLE001 — position is optional, coords fall back
         return None
-    return None
 
 
 def derive_start_time(
@@ -843,11 +863,14 @@ def build_plan(
     start: str,
     dry_run: bool,
     elevation_cutoff: Optional[float] = None,
+    coords_provisional: bool = False,
 ) -> List[Step]:
     """Build the ordered step list from the manifest + probed serial.
 
     ``elevation_cutoff`` is the PROBED tracking mask; ``receiver.
-    elevation_cutoff`` in the manifest overrides it.
+    elevation_cutoff`` in the manifest overrides it. ``coords_provisional``
+    marks lat/lon/height as a receiver fix, so add-tos-station does not label
+    them surveyed.
     """
     sid = m["station_id"].upper()
     rx = m.get("receiver") or {}
@@ -884,6 +907,8 @@ def build_plan(
     for flag, key in (("--lat", "lat"), ("--lon", "lon"), ("--height", "height")):
         if m.get(key) is not None:
             argv += [flag, str(m[key])]
+    if coords_provisional and _have_coords(m):
+        argv += ["--coords-provisional"]
     if m.get("site_name"):
         argv += ["--site-name", m["site_name"]]
     if m.get("continuity"):
@@ -1215,30 +1240,78 @@ def _ecef_xyz(m: Dict[str, Any]) -> Optional[Tuple[float, float, float]]:
     return x, y, z
 
 
-def _okada_gamit_notes(m: Dict[str, Any], sid: str) -> List[str]:
-    """Compute the okada GAMIT analysis-lane entries (lfile./list_ice4/list_imo).
+#: Read-only views of okada's /D/DATABASE/CAMP (laptop NFS mirror, okada itself).
+_CAMP_DIRS = ("/mnt_data/gps_database/CAMP", "/D/DATABASE/CAMP")
+
+
+def _shortest_list_ice(dirs: Tuple[str, ...] = _CAMP_DIRS) -> Optional[str]:
+    """Name of the shortest ``list_ice1..6`` (the GAMIT sub-network a new
+    station joins — bgo, 2026-12-10), or ``None`` when no mirror is readable."""
+    for d in dirs:
+        files = [Path(d) / f"list_ice{i}" for i in range(1, 7)]
+        sizes = {}
+        for f in files:
+            try:
+                sizes[f.name] = len(
+                    [ln for ln in f.read_text().splitlines() if ln.strip()]
+                )
+            except OSError:
+                continue
+        if sizes:
+            return min(sizes, key=lambda k: (sizes[k], k))
+    return None
+
+
+def _area_section(area: str) -> Optional[str]:
+    """Top-level section of station_areas.yaml that defines ``area``
+    (``volcanic_areas`` / ``regional_areas`` / ``monitoring_areas``), or None."""
+    try:
+        import yaml
+
+        from ..db.seeder import resolve_areas_yaml
+
+        data = yaml.safe_load(resolve_areas_yaml().read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 — a hint only; never fail the run on it
+        return None
+    for section, body in (data or {}).items():
+        if str(section).endswith("_areas") and isinstance(body, dict) and area in body:
+            return str(section)
+    return None
+
+
+def _okada_gamit_notes(
+    m: Dict[str, Any], sid: str, start: Optional[str] = None
+) -> List[str]:
+    """Compute the okada GAMIT analysis-lane entries (lfile./list_ice*/list_imo).
 
     ``tosGPS syncMeta`` writes station.info but NOT these three; a new station
     needs an idempotent append on okada (as gpsops) to enter the GLOBK analysis
     lane. The lfile. apriori is ECEF XYZ (from lat/lon/height) + a GLOBK
     TimetoYearf epoch; velocities are placeholders (``NEED TO UPDATE``).
+
+    The epoch is the day of the RESOLVED install instant ``start`` — the one
+    every device carries — never re-read from the manifest (a bare or absent
+    ``date_start`` used to fall back to the day the notes were printed).
     """
     ecef = _ecef_xyz(m)
     if ecef is None:
-        return ["(okada lfile./list_ice4/list_imo: skip — no coordinates)"]
+        return ["(okada lfile./list_ice*/list_imo: skip — no coordinates)"]
     x, y, z = ecef
-    from datetime import datetime
-
     from gtimes.timefunc import TimetoYearf
 
-    ds = m.get("date_start")
-    if ds and "T" in str(ds):
-        d = datetime.fromisoformat(str(ds))
-        yr, mo, day = d.year, d.month, d.day
-    else:
-        now = datetime.now(UTC)
-        yr, mo, day = now.year, now.month, now.day
-    epoch = TimetoYearf(yr, mo, day)
+    d = (
+        datetime.fromisoformat(str(start)[:10])
+        if start
+        else datetime.now(UTC).replace(tzinfo=None)
+    )
+    epoch = TimetoYearf(d.year, d.month, d.day)
+    ice = _shortest_list_ice()
+    ice_line = (
+        f"  /D/DATABASE/CAMP/{ice:<11} += {sid.lower()}   (the shortest list_ice*)"
+        if ice
+        else f"  /D/DATABASE/CAMP/list_ice<N> += {sid.lower()}   "
+        "(pick the shortest: wc -l list_ice[1-6])"
+    )
 
     lf = (
         f" {sid.upper()}_GPS {x:12.4f}  {y:12.4f}  {z:12.4f}   "
@@ -1247,7 +1320,7 @@ def _okada_gamit_notes(m: Dict[str, Any], sid: str) -> List[str]:
     return [
         "okada GAMIT analysis lane (idempotent append as gpsops@okada):",
         f"  /D/DATABASE/GAMIT/lfile.    += {lf}",
-        f"  /D/DATABASE/CAMP/list_ice4  += {sid.lower()}",
+        ice_line,
         f"  /D/WEEKS/list_imo           += {sid.lower()}",
     ]
 
@@ -1279,7 +1352,12 @@ def _yang_notes(m: Dict[str, Any], sid: str) -> List[str]:
     return notes
 
 
-def _post_onboarding_notes(m: Dict[str, Any], sid: str) -> List[str]:
+def _post_onboarding_notes(
+    m: Dict[str, Any],
+    sid: str,
+    start: Optional[str] = None,
+    marker: Optional[str] = None,
+) -> List[str]:
     """Cross-tool steps that finish a greenfield install, printed as a checklist.
 
     These are deliberately NOT auto-run by the orchestrator: they span three
@@ -1287,15 +1365,25 @@ def _post_onboarding_notes(m: Dict[str, Any], sid: str) -> List[str]:
     Grafana DB, ``tosGPS syncMeta`` on the GAMIT metadata, and the okada GAMIT
     analysis lane) and several are fleet-wide operations. A human runs them
     after the TOS sequence lands.
+
+    ``start`` is the resolved install instant (dates the lfile. epoch);
+    ``marker`` the receiver's probed MarkerName (None = not probed).
     """
     notes = [
         # Materialise [SID] into the gps-config-data repo (the local copy
         # add-tos-station writes is overwritten by the sync timer).
-        f"receivers cfg add-station {sid} --global --push  "
+        f"receivers cfg add-station {sid} --global --push --no-dry-run  "
         "— materialise [SID] into gps-config-data",
-        # Receiver marker: TEST → the settled 4-char code (setMarkerParameters).
-        f"receivers rec-config {sid} --push <config with 'setMarkerParameters, \"{sid}\"'> "
-        "— set the receiver marker name from TEST to the station code",
+    ]
+    if marker is None or marker.strip().upper() != sid.upper():
+        # Receiver marker → the settled 4-char code (setMarkerParameters).
+        found = f"is {marker!r}" if marker is not None else "was not read"
+        notes.append(
+            f"receivers rec-config {sid} --push <config with "
+            f"'setMarkerParameters, \"{sid}\"'> — the receiver MarkerName {found}; "
+            "set it to the station code"
+        )
+    notes += [
         # Grafana station table/map/areas: stations.cfg + station_areas.yaml.
         "receivers db seed --only stations ; receivers db seed --only coordinates ; "
         "receivers db seed --only areas  — Grafana (station/coords/area membership)",
@@ -1304,13 +1392,20 @@ def _post_onboarding_notes(m: Dict[str, Any], sid: str) -> List[str]:
         "--write-repo --push --non-interactive  — GAMIT station.info",
     ]
     if m.get("regional_area"):
+        area = str(m["regional_area"])
+        section = _area_section(area)
+        where = (
+            f"{section}.{area}.stations"
+            if section
+            else f"'{area}' (NOT found in station_areas.yaml — check the name)"
+        )
         notes.append(
-            f"station_areas.yaml: add {sid} to "
-            f"regional_areas.{m['regional_area']}.stations (gps-config-data), "
+            f"station_areas.yaml: add {sid} to {where}, and to every other list "
+            "its neighbours are in (volcanic_/regional_/monitoring_areas); "
             "commit+push, then receivers db seed --only areas  "
             "— Grafana map area membership"
         )
-    notes += _okada_gamit_notes(m, sid)
+    notes += _okada_gamit_notes(m, sid, start)
     notes += _yang_notes(m, sid)
     return notes
 
@@ -1375,7 +1470,15 @@ def _tos_lookup() -> Any:
 
 def onboard_station(args: argparse.Namespace) -> int:
     """Run ``cfg onboard-station``. ``args`` comes from the registered parser."""
-    from .onboard_journal import Journal
+    from .onboard_journal import (
+        PIN_TOLERANCE_S,
+        Journal,
+        drop_plan,
+        load_plan,
+        manifest_hash,
+        plan_path,
+        save_plan,
+    )
     from .onboard_preflight import (
         INSTALL_STEPS,
         PreflightUnavailableError,
@@ -1465,6 +1568,10 @@ def onboard_station(args: argparse.Namespace) -> int:
 
     serial: Optional[str] = None
     uptime_s: Optional[int] = None
+    #: The receiver's probed MarkerName (None = not probed).
+    marker: Optional[str] = None
+    #: lat/lon/height came from the receiver, not the manifest (a survey).
+    coords_provisional = False
     cutoff: Optional[float] = None
     parser: Optional[argparse.ArgumentParser] = None
     pf_step = _port_forward_step(m, dry_run)
@@ -1478,6 +1585,7 @@ def onboard_station(args: argparse.Namespace) -> int:
         cutoff = journal.elevation_cutoff
         if not _have_coords(m) and journal.position:
             m["lat"], m["lon"], m["height"] = journal.position
+            coords_provisional = journal.position_provisional
         start, provenance = journal.start, f"resumed from {journal.path}"
         pf_step = None  # additive-only, and the first run already ran it
     else:
@@ -1511,6 +1619,7 @@ def onboard_station(args: argparse.Namespace) -> int:
                     return 1
             else:
                 serial = identity.serial
+                marker = getattr(identity, "marker_name", None)
                 say(
                     f"↳ receiver: serial={identity.serial} model={identity.model_raw} "
                     f"fw={identity.firmware_version}"
@@ -1527,15 +1636,57 @@ def onboard_station(args: argparse.Namespace) -> int:
                 if not _have_coords(m):
                     pos = _probe_position(str(rx_probe), int(rx_port or 28784))
                     if pos:
-                        m["lat"], m["lon"], m["height"] = pos
+                        m["lat"], m["lon"], m["height"] = pos[:3]
+                        coords_provisional = True
                         say(
-                            f"↳ position (static): lat={pos[0]:.9f} "
-                            f"lon={pos[1]:.9f} height={pos[2]:.4f}"
+                            f"↳ position (receiver {pos[3]} fix, provisional): "
+                            f"lat={pos[0]:.9f} lon={pos[1]:.9f} height={pos[2]:.4f}"
                         )
 
         start, provenance = derive_start_time(
             m.get("date_start"), bool(m.get("date_from_uptime")), uptime_s
         )
+
+        # ---- Reuse the dry-run's pin (same manifest) --------------------
+        # What the operator reviewed in the dry-run is what gets written:
+        # uptime is re-read here, so without the pin the instant drifts by
+        # the probe jitter (SVHC: :11 → :12) and a probed position jitters.
+        pinned = None if dry_run else load_plan(sid)
+        if pinned is not None and pinned.get("manifest_hash") != manifest_hash(
+            args.manifest
+        ):
+            say("↳ manifest changed since the dry-run — its plan is not reused")
+            pinned = None
+        if pinned is not None:
+            if pinned.get("serial") and serial and pinned["serial"] != serial:
+                warn(
+                    f"❌ the receiver now reports serial {serial}, the dry-run saw "
+                    f"{pinned['serial']}. Run the dry-run again. Nothing was written."
+                )
+                return 2
+            p_start = pinned.get("start")
+            if p_start and not m.get("date_start"):
+                if uptime_s and "T" in start and "T" in str(p_start):
+                    gap = abs(
+                        (
+                            datetime.fromisoformat(start)
+                            - datetime.fromisoformat(str(p_start))
+                        ).total_seconds()
+                    )
+                    if gap > PIN_TOLERANCE_S:
+                        warn(
+                            f"❌ receiver uptime now dates the install {start}, the "
+                            f"dry-run pinned {p_start} ({gap:.0f} s apart): the "
+                            "receiver has rebooted since, so its uptime no longer "
+                            "dates the install.\n"
+                            f"   Set date_start: {p_start} in the manifest (or the "
+                            "real power-on time) and run again. Nothing was written."
+                        )
+                        return 2
+                start = str(p_start)
+                provenance = f"pinned by the dry-run ({plan_path(sid)})"
+            if coords_provisional and pinned.get("position"):
+                m["lat"], m["lon"], m["height"] = pinned["position"]
     say(f"↳ install instant: {start}  ({provenance})")
 
     # ---- Warnings for things the manifest left out ----------------------
@@ -1545,9 +1696,20 @@ def onboard_station(args: argparse.Namespace) -> int:
         warn("⚠️  antenna.serial missing — antenna install step will be skipped")
     if mon.get("height") is None:
         warn("⚠️  monument.height missing — monument step will be skipped")
-    if not _have_coords(m):
+    if not _have_coords(m) and not station_written:
+        # Refuse BEFORE any TOS write: without a position the plan would
+        # register the station (an undeletable land site) with whatever the
+        # probe left behind — on SVHC that was 0°N 0°E.
         warn(
-            "⚠️  no surveyed coordinates — using receiver PVT fix (metre-level, provisional)"
+            "❌ no position: the manifest has no lat/lon/height and the receiver "
+            "gave neither a static position nor a PVT fix.\n"
+            "   Add lat/lon/height (ellipsoidal) to the manifest. Nothing was written."
+        )
+        return 2
+    if coords_provisional:
+        warn(
+            "⚠️  no surveyed coordinates — using the receiver's own fix "
+            "(metre-level, provisional; replace when surveyed)"
         )
     geo = m.get("geology") or {}
     # fracture_spacing has no catalog default: absent, §1 keeps its hint text.
@@ -1569,7 +1731,14 @@ def onboard_station(args: argparse.Namespace) -> int:
         )
 
     # ---- Build the plan --------------------------------------------------
-    plan = build_plan(m, serial or "", start, dry_run, elevation_cutoff=cutoff)
+    plan = build_plan(
+        m,
+        serial or "",
+        start,
+        dry_run,
+        elevation_cutoff=cutoff,
+        coords_provisional=coords_provisional,
+    )
     if dry_run and pf_step:
         plan = [pf_step] + plan
     by_key = {s.key: s for s in plan}
@@ -1646,11 +1815,31 @@ def onboard_station(args: argparse.Namespace) -> int:
             say(f"        → {step.command_line()}")
 
     if dry_run:
+        if not resume:
+            pin_path = save_plan(
+                sid,
+                {
+                    "manifest_hash": manifest_hash(args.manifest),
+                    "start": start,
+                    "provenance": provenance,
+                    "serial": serial or "",
+                    "position": (
+                        [float(m["lat"]), float(m["lon"]), float(m["height"])]
+                        if _have_coords(m)
+                        else None
+                    ),
+                    "position_provisional": coords_provisional,
+                },
+            )
+            say(
+                f"\n↳ plan pinned: {pin_path} — the real run uses install instant "
+                f"{start} as long as the manifest is unchanged"
+            )
         say(
             "\n(dry run — no TOS or stations.cfg writes. Re-run with --no-dry-run to apply.)"
         )
         say("\nPost-onboarding (cross-tool) steps:")
-        for note in _post_onboarding_notes(m, sid):
+        for note in _post_onboarding_notes(m, sid, start, marker):
             say(f"   • {note}")
         return 0
 
@@ -1666,8 +1855,10 @@ def onboard_station(args: argparse.Namespace) -> int:
                 if _have_coords(m)
                 else None
             ),
+            position_provisional=coords_provisional,
         )
         journal.save()
+        drop_plan(sid)  # the journal pins the inputs from here on
     for key in mark_done:
         journal.mark_done(key, by_key[key].argv, by_hand=True)
     say(f"↳ journal: {journal.path}")
@@ -1735,7 +1926,7 @@ def onboard_station(args: argparse.Namespace) -> int:
         f"\n✅ onboarding sequence complete for {sid}. Verify with: receivers cfg history {sid}"
     )
     say("\nPost-onboarding (cross-tool) steps:")
-    for note in _post_onboarding_notes(m, sid):
+    for note in _post_onboarding_notes(m, sid, start, marker):
         say(f"   • {note}")
     return 0
 

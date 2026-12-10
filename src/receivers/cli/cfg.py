@@ -2188,7 +2188,7 @@ def cmd_cfg_add_tos_station(args) -> int:
         override = overrides[cfg_key]
         if override is not None:
             coords[cfg_key] = str(override)
-            surveyed[cfg_key] = True
+            surveyed[cfg_key] = not getattr(args, "coords_provisional", False)
             if probe_ok:
                 fields[cfg_key] = str(override)
         else:
@@ -5094,6 +5094,13 @@ and every RINEX header comes out incomplete.
     )
     ats.add_argument(
         "--height", help="Override the probed height with a surveyed value (metres)"
+    )
+    ats.add_argument(
+        "--coords-provisional",
+        action="store_true",
+        help="--lat/--lon/--height are a receiver fix (metre-level), NOT a survey: "
+        "label them provisional in stations.cfg and the output. Set by "
+        "onboard-station when it probed the position.",
     )
     ats.add_argument(
         "--receiver-type",

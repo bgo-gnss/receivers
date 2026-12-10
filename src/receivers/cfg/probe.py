@@ -84,6 +84,81 @@ def _query_receiver_identity(
         return None
 
 
+#: SBF do-not-use value for float64 fields (Septentrio reference guide §4.1.3).
+_SBF_DNU_F64 = -2e10
+
+
+def parse_static_pos_geodetic(resp: str) -> Optional[Tuple[float, float, float]]:
+    """``(lat, lon, height)`` from a ``getStaticPosGeodetic`` reply, or ``None``.
+
+    An all-zero reply is the receiver's EMPTY slot, not a position: it is what a
+    receiver in ``PVTMode, Static, …, auto`` (the factory default) returns, and
+    taking it at face value put SVHC at 0°N 0°E (2026-12-10).
+    """
+    for line in resp.splitlines():
+        if line.strip().startswith("StaticPosGeodetic"):
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) < 5:
+                return None
+            try:
+                lat, lon, h = float(parts[2]), float(parts[3]), float(parts[4])
+            except ValueError:
+                return None
+            if lat == 0.0 and lon == 0.0 and h == 0.0:
+                return None
+            return lat, lon, h
+    return None
+
+
+def parse_pvt_geodetic2(block: bytes) -> Optional[Tuple[float, float, float]]:
+    """``(lat_deg, lon_deg, ellipsoidal_height)`` from an SBF PVTGeodetic2 block.
+
+    ``None`` when the receiver has no solution (mode 0), reports a PVT error, or
+    a field is do-not-use / NaN / out of range. Mode 3 ("fixed location") is
+    accepted: in ``Static … auto`` the receiver averages its own fix and then
+    holds it, which is exactly the provisional position we want.
+    """
+    import math
+    import struct
+
+    if not block or len(block) < 40:
+        return None
+    mode, error = block[14] & 0x0F, block[15]
+    if mode == 0 or error != 0:
+        return None
+    lat_r, lon_r, h = struct.unpack_from("<ddd", block, 16)
+    if any(math.isnan(v) or v <= _SBF_DNU_F64 for v in (lat_r, lon_r, h)):
+        return None
+    lat, lon = math.degrees(lat_r), math.degrees(lon_r)
+    if abs(lat) > 90 or abs(lon) > 180:
+        return None
+    return lat, lon, h
+
+
+def read_receiver_position(client: Any) -> Optional[Tuple[float, float, float, str]]:
+    """Position from a CONNECTED PolaRx5 TCP client: ``(lat, lon, h, source)``.
+
+    ``source`` is ``"static"`` (the configured static position) or ``"pvt"``
+    (the live PVTGeodetic2 solution). Static wins when it is set; an empty
+    (all-zero) static slot falls through to the live fix. Never raises.
+    """
+    try:
+        pos = parse_static_pos_geodetic(
+            client.send_command("getStaticPosGeodetic", wait_time=0.8) or ""
+        )
+        if pos:
+            return (*pos, "static")
+    except Exception as exc:  # noqa: BLE001 — fall through to the live fix
+        logger.debug("getStaticPosGeodetic failed: %s", exc)
+    try:
+        pos = parse_pvt_geodetic2(client.request_sbf_block("PVTGeodetic", 4007))
+        if pos:
+            return (*pos, "pvt")
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("PVTGeodetic2 request failed: %s", exc)
+    return None
+
+
 def _fallback_identity_from_lightweight_probe(
     station_id: str, station_config: Dict[str, Any]
 ) -> Dict[str, Any]:
@@ -135,16 +210,13 @@ def _fallback_identity_from_lightweight_probe(
         )
         if client.connect():
             try:
-                resp = client.send_command("getStaticPosGeodetic", wait_time=0.8)
+                pos = read_receiver_position(client)
             finally:
                 client.disconnect()
-            for line in resp.splitlines():
-                if line.strip().startswith("StaticPosGeodetic"):
-                    parts = [p.strip() for p in line.split(",")]
-                    if len(parts) >= 5:
-                        identity["latitude"] = float(parts[2])
-                        identity["longitude"] = float(parts[3])
-                        identity["height"] = float(parts[4])
+            if pos:
+                identity["latitude"], identity["longitude"], identity["height"] = pos[
+                    :3
+                ]
     except Exception as exc:  # noqa: BLE001
         logger.debug("[%s] static-position fallback failed: %s", station_id, exc)
 

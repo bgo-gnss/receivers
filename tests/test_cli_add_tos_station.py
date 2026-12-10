@@ -186,6 +186,34 @@ def test_surveyed_override_beats_probe(parser, patched, stations_cfg: Path):
     assert "surveyed" in text
 
 
+def test_coords_provisional_flag_is_not_labelled_surveyed(
+    parser, patched, stations_cfg: Path
+):
+    """onboard-station passes its PROBED position as --lat/--lon/--height; with
+    --coords-provisional it must stay labelled a receiver fix (SVHC 2026-12-10:
+    a PVT fix was written as "supplied (surveyed)")."""
+    rc = cmd_cfg_add_tos_station(
+        _args(
+            parser,
+            *BASE,
+            "--lat",
+            "66.4857100",
+            "--lon",
+            "-16.4998200",
+            "--height",
+            "103.500",
+            "--coords-provisional",
+            "--no-dry-run",
+        )
+    )
+
+    assert rc == 0
+    text = stations_cfg.read_text()
+    assert "latitude = 66.4857100" in text
+    assert "PVT fix" in text
+    assert "supplied explicitly (surveyed)" not in text
+
+
 def test_partial_override_still_marked_provisional(parser, patched, stations_cfg: Path):
     """One surveyed value among three does not make the position surveyed."""
     cmd_cfg_add_tos_station(_args(parser, *BASE, "--lat", "66.4", "--no-dry-run"))
