@@ -908,9 +908,8 @@ def test_okada_gamit_notes_computes_ecef_and_epoch():
         "lat": 65.940941,
         "lon": -18.195521,
         "height": 154.25,
-        "date_start": "2026-11-25T21:10:19",
     }
-    notes = _okada_gamit_notes(m, "GRVK")
+    notes = _okada_gamit_notes(m, "GRVK", "2026-11-25T21:10:19")
     lf = next(n for n in notes if "lfile." in n)
     # Grenivík's ECEF apriori + the 2026-11-25 noon GLOBK epoch.
     assert "GRVK_GPS" in lf
@@ -918,7 +917,7 @@ def test_okada_gamit_notes_computes_ecef_and_epoch():
     assert "-814243.7071" in lf
     assert "5801406.7460" in lf
     assert "2026.9000" in lf
-    assert any("grvk" in n for n in notes if "list_ice4" in n)
+    assert any("grvk" in n for n in notes if "list_ice" in n)  # shortest, not ice4
     assert any("grvk" in n for n in notes if "list_imo" in n)
 
 
@@ -928,13 +927,86 @@ def test_okada_gamit_notes_skips_without_coords():
     assert "skip" in _okada_gamit_notes({"lat": 65.9}, "GRVK")[0]
 
 
-def test_post_onboarding_notes_include_regional_area():
-    from receivers.cli.onboard_station import _post_onboarding_notes
+def test_post_onboarding_notes_name_the_real_area_section(monkeypatch):
+    """SVHC: the hint said regional_areas.svinafellsheidi — it is a
+    monitoring area. The section is now read from station_areas.yaml."""
+    from receivers.cli import onboard_station as mod
 
-    notes = _post_onboarding_notes({"regional_area": "north"}, "GRVK")
+    monkeypatch.setattr(
+        mod, "_area_section", lambda a: {"svinafellsheidi": "monitoring_areas"}.get(a)
+    )
+    notes = mod._post_onboarding_notes({"regional_area": "svinafellsheidi"}, "SVHC")
     area_note = next(n for n in notes if "station_areas.yaml" in n)
-    assert "regional_areas.north.stations" in area_note
-    assert "GRVK" in area_note
+    assert "monitoring_areas.svinafellsheidi.stations" in area_note
+    assert "regional_areas.svinafellsheidi" not in area_note
+    notes = mod._post_onboarding_notes({"regional_area": "nowhere"}, "SVHC")
+    assert "NOT found" in next(n for n in notes if "station_areas.yaml" in n)
+
+
+def test_area_section_reads_station_areas_yaml(tmp_path, monkeypatch):
+    from receivers.cli import onboard_station as mod
+    from receivers.db import seeder
+
+    y = tmp_path / "station_areas.yaml"
+    y.write_text(
+        "regional_areas:\n  vatnajokull:\n    stations: [SVIE]\n"
+        "monitoring_areas:\n  svinafellsheidi:\n    stations: [SVIE]\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(seeder, "resolve_areas_yaml", lambda: y)
+    assert mod._area_section("svinafellsheidi") == "monitoring_areas"
+    assert mod._area_section("vatnajokull") == "regional_areas"
+    assert mod._area_section("nowhere") is None
+
+
+def test_shortest_list_ice_is_chosen(tmp_path):
+    from receivers.cli.onboard_station import _shortest_list_ice
+
+    for i, n in enumerate([55, 56, 54, 56, 57, 56], start=1):
+        (tmp_path / f"list_ice{i}").write_text("x\n" * n)
+    (tmp_path / "list_ice6~~").write_text("x\n")  # backups never count
+    assert _shortest_list_ice((str(tmp_path),)) == "list_ice3"
+    assert _shortest_list_ice((str(tmp_path / "missing"),)) is None
+
+
+def test_okada_notes_use_the_shortest_list_and_the_install_epoch(monkeypatch):
+    from receivers.cli import onboard_station as mod
+
+    monkeypatch.setattr(mod, "_shortest_list_ice", lambda *a: "list_ice1")
+    m = {"lat": 63.99896505, "lon": -16.84019192, "height": 564.808}
+    notes = mod._okada_gamit_notes(m, "SVHC", "2026-12-10T14:34:12")
+    assert any("CAMP/list_ice1" in n and "svhc" in n for n in notes)
+    assert not any("list_ice4" in n for n in notes)
+    lf = next(n for n in notes if "lfile." in n)
+    assert "2683691.1382" in lf and "2026.9411" in lf
+
+
+def test_okada_epoch_follows_start_not_the_manifest(monkeypatch):
+    """A bare manifest date_start used to fall back to TODAY for the epoch."""
+    from receivers.cli import onboard_station as mod
+
+    monkeypatch.setattr(mod, "_shortest_list_ice", lambda *a: None)
+    m = {"lat": 64.0, "lon": -16.8, "height": 500.0, "date_start": "2020-01-01"}
+    lf = next(
+        n for n in mod._okada_gamit_notes(m, "SVHC", "2026-12-10") if "lfile." in n
+    )
+    assert "2026.9411" in lf
+    assert any("list_ice<N>" in n for n in mod._okada_gamit_notes(m, "SVHC", None))
+
+
+def test_marker_note_only_when_the_marker_differs():
+    notes = _post_onboarding_notes({}, "SVHC", marker="SVHC")
+    assert not any("setMarkerParameters" in n for n in notes)
+    notes = _post_onboarding_notes({}, "SVHC", marker="TEST")
+    assert any("setMarkerParameters" in n and "'TEST'" in n for n in notes)
+    notes = _post_onboarding_notes({}, "SVHC")  # not probed → still listed
+    assert any("setMarkerParameters" in n for n in notes)
+
+
+def test_add_station_note_is_not_a_dry_run():
+    notes = _post_onboarding_notes({}, "SVHC")
+    add = next(n for n in notes if "add-station" in n)
+    assert "--global --push --no-dry-run" in add
 
 
 def test_post_onboarding_notes_omit_regional_area_when_unset():
@@ -1559,3 +1631,29 @@ def test_apply_drops_the_pin_once_the_journal_holds_it(uptime_derived):
     assert plan_path("GRNV").exists()
     assert o.go(apply=True) == 0
     assert not plan_path("GRNV").exists()
+
+
+def test_dry_run_notes_get_the_probed_marker_and_the_install_epoch(
+    orchestrated, monkeypatch, capsys
+):
+    """The WIRING: the orchestrator must hand the notes the probed MarkerName
+    and the resolved instant (START = 2026-11-25 → epoch 2026.9000)."""
+    import types
+
+    from receivers.cli import onboard_station as mod
+
+    monkeypatch.setattr(mod, "_shortest_list_ice", lambda *a: "list_ice1")
+    monkeypatch.setattr(
+        mod,
+        "_probe_identity",
+        lambda *a: types.SimpleNamespace(
+            serial="4108674",
+            model_raw="POLARX5",
+            firmware_version="5.7.0",
+            marker_name="GRNV",
+        ),
+    )
+    assert orchestrated.go(apply=False) == 0
+    out = capsys.readouterr().out
+    assert "setMarkerParameters" not in out
+    assert "2026.9000 NEED TO UPDATE" in out

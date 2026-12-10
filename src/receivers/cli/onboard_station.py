@@ -1240,30 +1240,78 @@ def _ecef_xyz(m: Dict[str, Any]) -> Optional[Tuple[float, float, float]]:
     return x, y, z
 
 
-def _okada_gamit_notes(m: Dict[str, Any], sid: str) -> List[str]:
-    """Compute the okada GAMIT analysis-lane entries (lfile./list_ice4/list_imo).
+#: Read-only views of okada's /D/DATABASE/CAMP (laptop NFS mirror, okada itself).
+_CAMP_DIRS = ("/mnt_data/gps_database/CAMP", "/D/DATABASE/CAMP")
+
+
+def _shortest_list_ice(dirs: Tuple[str, ...] = _CAMP_DIRS) -> Optional[str]:
+    """Name of the shortest ``list_ice1..6`` (the GAMIT sub-network a new
+    station joins — bgo, 2026-12-10), or ``None`` when no mirror is readable."""
+    for d in dirs:
+        files = [Path(d) / f"list_ice{i}" for i in range(1, 7)]
+        sizes = {}
+        for f in files:
+            try:
+                sizes[f.name] = len(
+                    [ln for ln in f.read_text().splitlines() if ln.strip()]
+                )
+            except OSError:
+                continue
+        if sizes:
+            return min(sizes, key=lambda k: (sizes[k], k))
+    return None
+
+
+def _area_section(area: str) -> Optional[str]:
+    """Top-level section of station_areas.yaml that defines ``area``
+    (``volcanic_areas`` / ``regional_areas`` / ``monitoring_areas``), or None."""
+    try:
+        import yaml
+
+        from ..db.seeder import resolve_areas_yaml
+
+        data = yaml.safe_load(resolve_areas_yaml().read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 — a hint only; never fail the run on it
+        return None
+    for section, body in (data or {}).items():
+        if str(section).endswith("_areas") and isinstance(body, dict) and area in body:
+            return str(section)
+    return None
+
+
+def _okada_gamit_notes(
+    m: Dict[str, Any], sid: str, start: Optional[str] = None
+) -> List[str]:
+    """Compute the okada GAMIT analysis-lane entries (lfile./list_ice*/list_imo).
 
     ``tosGPS syncMeta`` writes station.info but NOT these three; a new station
     needs an idempotent append on okada (as gpsops) to enter the GLOBK analysis
     lane. The lfile. apriori is ECEF XYZ (from lat/lon/height) + a GLOBK
     TimetoYearf epoch; velocities are placeholders (``NEED TO UPDATE``).
+
+    The epoch is the day of the RESOLVED install instant ``start`` — the one
+    every device carries — never re-read from the manifest (a bare or absent
+    ``date_start`` used to fall back to the day the notes were printed).
     """
     ecef = _ecef_xyz(m)
     if ecef is None:
-        return ["(okada lfile./list_ice4/list_imo: skip — no coordinates)"]
+        return ["(okada lfile./list_ice*/list_imo: skip — no coordinates)"]
     x, y, z = ecef
-    from datetime import datetime
-
     from gtimes.timefunc import TimetoYearf
 
-    ds = m.get("date_start")
-    if ds and "T" in str(ds):
-        d = datetime.fromisoformat(str(ds))
-        yr, mo, day = d.year, d.month, d.day
-    else:
-        now = datetime.now(UTC)
-        yr, mo, day = now.year, now.month, now.day
-    epoch = TimetoYearf(yr, mo, day)
+    d = (
+        datetime.fromisoformat(str(start)[:10])
+        if start
+        else datetime.now(UTC).replace(tzinfo=None)
+    )
+    epoch = TimetoYearf(d.year, d.month, d.day)
+    ice = _shortest_list_ice()
+    ice_line = (
+        f"  /D/DATABASE/CAMP/{ice:<11} += {sid.lower()}   (the shortest list_ice*)"
+        if ice
+        else f"  /D/DATABASE/CAMP/list_ice<N> += {sid.lower()}   "
+        "(pick the shortest: wc -l list_ice[1-6])"
+    )
 
     lf = (
         f" {sid.upper()}_GPS {x:12.4f}  {y:12.4f}  {z:12.4f}   "
@@ -1272,7 +1320,7 @@ def _okada_gamit_notes(m: Dict[str, Any], sid: str) -> List[str]:
     return [
         "okada GAMIT analysis lane (idempotent append as gpsops@okada):",
         f"  /D/DATABASE/GAMIT/lfile.    += {lf}",
-        f"  /D/DATABASE/CAMP/list_ice4  += {sid.lower()}",
+        ice_line,
         f"  /D/WEEKS/list_imo           += {sid.lower()}",
     ]
 
@@ -1304,7 +1352,12 @@ def _yang_notes(m: Dict[str, Any], sid: str) -> List[str]:
     return notes
 
 
-def _post_onboarding_notes(m: Dict[str, Any], sid: str) -> List[str]:
+def _post_onboarding_notes(
+    m: Dict[str, Any],
+    sid: str,
+    start: Optional[str] = None,
+    marker: Optional[str] = None,
+) -> List[str]:
     """Cross-tool steps that finish a greenfield install, printed as a checklist.
 
     These are deliberately NOT auto-run by the orchestrator: they span three
@@ -1312,15 +1365,25 @@ def _post_onboarding_notes(m: Dict[str, Any], sid: str) -> List[str]:
     Grafana DB, ``tosGPS syncMeta`` on the GAMIT metadata, and the okada GAMIT
     analysis lane) and several are fleet-wide operations. A human runs them
     after the TOS sequence lands.
+
+    ``start`` is the resolved install instant (dates the lfile. epoch);
+    ``marker`` the receiver's probed MarkerName (None = not probed).
     """
     notes = [
         # Materialise [SID] into the gps-config-data repo (the local copy
         # add-tos-station writes is overwritten by the sync timer).
-        f"receivers cfg add-station {sid} --global --push  "
+        f"receivers cfg add-station {sid} --global --push --no-dry-run  "
         "— materialise [SID] into gps-config-data",
-        # Receiver marker: TEST → the settled 4-char code (setMarkerParameters).
-        f"receivers rec-config {sid} --push <config with 'setMarkerParameters, \"{sid}\"'> "
-        "— set the receiver marker name from TEST to the station code",
+    ]
+    if marker is None or marker.strip().upper() != sid.upper():
+        # Receiver marker → the settled 4-char code (setMarkerParameters).
+        found = f"is {marker!r}" if marker is not None else "was not read"
+        notes.append(
+            f"receivers rec-config {sid} --push <config with "
+            f"'setMarkerParameters, \"{sid}\"'> — the receiver MarkerName {found}; "
+            "set it to the station code"
+        )
+    notes += [
         # Grafana station table/map/areas: stations.cfg + station_areas.yaml.
         "receivers db seed --only stations ; receivers db seed --only coordinates ; "
         "receivers db seed --only areas  — Grafana (station/coords/area membership)",
@@ -1329,13 +1392,20 @@ def _post_onboarding_notes(m: Dict[str, Any], sid: str) -> List[str]:
         "--write-repo --push --non-interactive  — GAMIT station.info",
     ]
     if m.get("regional_area"):
+        area = str(m["regional_area"])
+        section = _area_section(area)
+        where = (
+            f"{section}.{area}.stations"
+            if section
+            else f"'{area}' (NOT found in station_areas.yaml — check the name)"
+        )
         notes.append(
-            f"station_areas.yaml: add {sid} to "
-            f"regional_areas.{m['regional_area']}.stations (gps-config-data), "
+            f"station_areas.yaml: add {sid} to {where}, and to every other list "
+            "its neighbours are in (volcanic_/regional_/monitoring_areas); "
             "commit+push, then receivers db seed --only areas  "
             "— Grafana map area membership"
         )
-    notes += _okada_gamit_notes(m, sid)
+    notes += _okada_gamit_notes(m, sid, start)
     notes += _yang_notes(m, sid)
     return notes
 
@@ -1498,6 +1568,8 @@ def onboard_station(args: argparse.Namespace) -> int:
 
     serial: Optional[str] = None
     uptime_s: Optional[int] = None
+    #: The receiver's probed MarkerName (None = not probed).
+    marker: Optional[str] = None
     #: lat/lon/height came from the receiver, not the manifest (a survey).
     coords_provisional = False
     cutoff: Optional[float] = None
@@ -1547,6 +1619,7 @@ def onboard_station(args: argparse.Namespace) -> int:
                     return 1
             else:
                 serial = identity.serial
+                marker = getattr(identity, "marker_name", None)
                 say(
                     f"↳ receiver: serial={identity.serial} model={identity.model_raw} "
                     f"fw={identity.firmware_version}"
@@ -1766,7 +1839,7 @@ def onboard_station(args: argparse.Namespace) -> int:
             "\n(dry run — no TOS or stations.cfg writes. Re-run with --no-dry-run to apply.)"
         )
         say("\nPost-onboarding (cross-tool) steps:")
-        for note in _post_onboarding_notes(m, sid):
+        for note in _post_onboarding_notes(m, sid, start, marker):
             say(f"   • {note}")
         return 0
 
@@ -1853,7 +1926,7 @@ def onboard_station(args: argparse.Namespace) -> int:
         f"\n✅ onboarding sequence complete for {sid}. Verify with: receivers cfg history {sid}"
     )
     say("\nPost-onboarding (cross-tool) steps:")
-    for note in _post_onboarding_notes(m, sid):
+    for note in _post_onboarding_notes(m, sid, start, marker):
         say(f"   • {note}")
     return 0
 
