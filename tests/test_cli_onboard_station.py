@@ -1425,3 +1425,38 @@ def test_manifest_zero_position_is_refused(tmp_path):
     )
     with pytest.raises(ValueError, match="empty static slot"):
         load_manifest(path)
+
+
+# ---------------------------------------------------------------------------
+# participants: list or comma string → one comma string in every argv
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["[bgo@vedur.is, jbf@vedur.is]", "'bgo@vedur.is, jbf@vedur.is'"],
+)
+def test_participants_list_or_string_normalised(tmp_path, value):
+    path = _write_manifest(
+        tmp_path, f"station_id: GRNV\nname: Grenivík\nparticipants: {value}\n"
+    )
+    assert load_manifest(path)["participants"] == "bgo@vedur.is,jbf@vedur.is"
+
+
+@pytest.mark.parametrize("value", ["[bgo]", "[1, 2]", "''"])
+def test_participants_must_be_emails(tmp_path, value):
+    path = _write_manifest(
+        tmp_path, f"station_id: GRNV\nname: Grenivík\nparticipants: {value}\n"
+    )
+    with pytest.raises(ValueError, match="participants must be e-mail"):
+        load_manifest(path)
+
+
+def test_participants_list_reaches_every_visit_argv_as_one_string(orchestrated):
+    orchestrated.state["manifest"]["participants"] = ["bgo@vedur.is", "jbf@vedur.is"]
+    assert orchestrated.go(apply=True) == 0
+    with_p = [argv for _, argv in orchestrated.calls if "--participants" in argv]
+    assert with_p, "no step carried --participants"
+    for argv in with_p:
+        assert _flag(argv, "--participants") == "bgo@vedur.is,jbf@vedur.is"
+        assert all(isinstance(a, str) for a in argv)

@@ -203,7 +203,7 @@ router:
   # discover_phone_via: VFLS   # optional: discover the SIM's MSISDN via another station's inbox
 
 # acquisition_mode: download   # optional (download | stream)
-# participants: bgo@vedur.is  # optional; vitjun participant(s), default bgo@vedur.is
+# participants: [bgo@vedur.is, jbf@vedur.is]  # optional; vitjun participants (list or comma string), default bgo@vedur.is
 # regional_area: north        # optional; station_areas.yaml area for the Grafana map
 # station_plate: NOAM         # tectonic plate (NOAM|EURA): TOS tectonic_plate (site log §2)
 #                              #   + yang's station-plate; omitted → site log says UNKNOWN
@@ -329,6 +329,26 @@ def _type_errors(data: Dict[str, Any]) -> List[str]:
             _set(data, section, key, float(value))
         except (TypeError, ValueError):
             errors.append(f"{label} must be a number, got {value!r}")
+
+    # participants: a YAML list or a comma string → ONE comma string, which is
+    # what every sub-verb's --participants takes. A raw list used to reach the
+    # argv and crash the first device step — after step 1 had created the
+    # undeletable land site.
+    pp = data.get("participants")
+    if pp is not None:
+        items = pp if isinstance(pp, list) else str(pp).split(",")
+        if not all(isinstance(x, str) for x in items):
+            errors.append(f"participants must be e-mail addresses, got {pp!r}")
+        else:
+            emails = [x.strip() for x in items if x.strip()]
+            bad = [x for x in emails if "@" not in x]
+            if not emails or bad:
+                errors.append(
+                    "participants must be e-mail addresses (list or comma "
+                    f"string), got {bad or pp!r}"
+                )
+            else:
+                data["participants"] = ",".join(emails)
 
     ds = data.get("date_start")
     if ds is not None:
