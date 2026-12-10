@@ -1400,7 +1400,15 @@ def _tos_lookup() -> Any:
 
 def onboard_station(args: argparse.Namespace) -> int:
     """Run ``cfg onboard-station``. ``args`` comes from the registered parser."""
-    from .onboard_journal import Journal
+    from .onboard_journal import (
+        PIN_TOLERANCE_S,
+        Journal,
+        drop_plan,
+        load_plan,
+        manifest_hash,
+        plan_path,
+        save_plan,
+    )
     from .onboard_preflight import (
         INSTALL_STEPS,
         PreflightUnavailableError,
@@ -1565,6 +1573,47 @@ def onboard_station(args: argparse.Namespace) -> int:
         start, provenance = derive_start_time(
             m.get("date_start"), bool(m.get("date_from_uptime")), uptime_s
         )
+
+        # ---- Reuse the dry-run's pin (same manifest) --------------------
+        # What the operator reviewed in the dry-run is what gets written:
+        # uptime is re-read here, so without the pin the instant drifts by
+        # the probe jitter (SVHC: :11 → :12) and a probed position jitters.
+        pinned = None if dry_run else load_plan(sid)
+        if pinned is not None and pinned.get("manifest_hash") != manifest_hash(
+            args.manifest
+        ):
+            say("↳ manifest changed since the dry-run — its plan is not reused")
+            pinned = None
+        if pinned is not None:
+            if pinned.get("serial") and serial and pinned["serial"] != serial:
+                warn(
+                    f"❌ the receiver now reports serial {serial}, the dry-run saw "
+                    f"{pinned['serial']}. Run the dry-run again. Nothing was written."
+                )
+                return 2
+            p_start = pinned.get("start")
+            if p_start and not m.get("date_start"):
+                if uptime_s and "T" in start and "T" in str(p_start):
+                    gap = abs(
+                        (
+                            datetime.fromisoformat(start)
+                            - datetime.fromisoformat(str(p_start))
+                        ).total_seconds()
+                    )
+                    if gap > PIN_TOLERANCE_S:
+                        warn(
+                            f"❌ receiver uptime now dates the install {start}, the "
+                            f"dry-run pinned {p_start} ({gap:.0f} s apart): the "
+                            "receiver has rebooted since, so its uptime no longer "
+                            "dates the install.\n"
+                            f"   Set date_start: {p_start} in the manifest (or the "
+                            "real power-on time) and run again. Nothing was written."
+                        )
+                        return 2
+                start = str(p_start)
+                provenance = f"pinned by the dry-run ({plan_path(sid)})"
+            if coords_provisional and pinned.get("position"):
+                m["lat"], m["lon"], m["height"] = pinned["position"]
     say(f"↳ install instant: {start}  ({provenance})")
 
     # ---- Warnings for things the manifest left out ----------------------
@@ -1693,6 +1742,26 @@ def onboard_station(args: argparse.Namespace) -> int:
             say(f"        → {step.command_line()}")
 
     if dry_run:
+        if not resume:
+            pin_path = save_plan(
+                sid,
+                {
+                    "manifest_hash": manifest_hash(args.manifest),
+                    "start": start,
+                    "provenance": provenance,
+                    "serial": serial or "",
+                    "position": (
+                        [float(m["lat"]), float(m["lon"]), float(m["height"])]
+                        if _have_coords(m)
+                        else None
+                    ),
+                    "position_provisional": coords_provisional,
+                },
+            )
+            say(
+                f"\n↳ plan pinned: {pin_path} — the real run uses install instant "
+                f"{start} as long as the manifest is unchanged"
+            )
         say(
             "\n(dry run — no TOS or stations.cfg writes. Re-run with --no-dry-run to apply.)"
         )
@@ -1716,6 +1785,7 @@ def onboard_station(args: argparse.Namespace) -> int:
             position_provisional=coords_provisional,
         )
         journal.save()
+        drop_plan(sid)  # the journal pins the inputs from here on
     for key in mark_done:
         journal.mark_done(key, by_key[key].argv, by_hand=True)
     say(f"↳ journal: {journal.path}")

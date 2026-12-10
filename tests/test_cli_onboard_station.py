@@ -1460,3 +1460,102 @@ def test_participants_list_reaches_every_visit_argv_as_one_string(orchestrated):
     for argv in with_p:
         assert _flag(argv, "--participants") == "bgo@vedur.is,jbf@vedur.is"
         assert all(isinstance(a, str) for a in argv)
+
+
+# ---------------------------------------------------------------------------
+# Dry-run plan pin (SVHC 2026-12-10: dry-run said 14:34:11, the real run
+# re-derived 14:34:12, and the hand-run router/SIM landed a second off)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def uptime_derived(orchestrated, monkeypatch):
+    """Manifest dates the install from uptime; each run 'derives' state['derived']."""
+    from receivers.cli import onboard_station as mod
+
+    m = orchestrated.state["manifest"]
+    m.pop("date_start")
+    m["date_from_uptime"] = True
+    orchestrated.state["uptime"] = 19404
+    orchestrated.state["derived"] = "2026-12-10T14:34:11"
+    monkeypatch.setattr(
+        mod,
+        "derive_start_time",
+        lambda *a: (orchestrated.state["derived"], "receiver uptime (19404s ago)"),
+    )
+    return orchestrated
+
+
+def _station_start(calls):
+    return _flag(calls[0][1], "--date-start")
+
+
+def test_apply_reuses_the_dry_run_instant(uptime_derived):
+    o = uptime_derived
+    assert o.go(apply=False) == 0
+    o.state["derived"] = "2026-12-10T14:34:12"  # probe jitter
+    assert o.go(apply=True) == 0
+    assert _station_start(o.calls) == "2026-12-10T14:34:11"
+    dated = [a for _, a in o.calls if "--date" in a or "--date-start" in a]
+    assert all(
+        _flag(a, "--date" if "--date" in a else "--date-start") == "2026-12-10T14:34:11"
+        for a in dated
+    )
+    assert o.journal().start == "2026-12-10T14:34:11"
+
+
+def test_reboot_since_the_dry_run_refuses(uptime_derived):
+    o = uptime_derived
+    assert o.go(apply=False) == 0
+    o.state["derived"] = "2026-12-10T19:02:40"  # receiver power-cycled
+    assert o.go(apply=True) == 2
+    assert o.calls == [] and o.journal() is None
+
+
+def test_changed_manifest_does_not_reuse_the_pin(uptime_derived):
+    o = uptime_derived
+    assert o.go(apply=False) == 0
+    o.state["manifest"]["name"] = "Grenivík II"
+    o.state["derived"] = "2026-12-10T14:34:12"
+    assert o.go(apply=True) == 0
+    assert _station_start(o.calls) == "2026-12-10T14:34:12"
+
+
+def test_swapped_receiver_since_the_dry_run_refuses(uptime_derived, monkeypatch):
+    import types
+
+    from receivers.cli import onboard_station as mod
+
+    o = uptime_derived
+    assert o.go(apply=False) == 0
+    monkeypatch.setattr(
+        mod,
+        "_probe_identity",
+        lambda *a: types.SimpleNamespace(
+            serial="9999999", model_raw="POLARX5", firmware_version="5.7.0"
+        ),
+    )
+    assert o.go(apply=True) == 2
+    assert o.calls == []
+
+
+def test_probed_position_is_pinned_too(uptime_derived, monkeypatch):
+    from receivers.cli import onboard_station as mod
+
+    o = uptime_derived
+    _without_coords(o)
+    fixes = iter([(64.0, -16.8, 564.808, "pvt"), (64.0000001, -16.8, 564.9, "pvt")])
+    monkeypatch.setattr(mod, "_probe_position", lambda *a: next(fixes))
+    assert o.go(apply=False) == 0
+    assert o.go(apply=True) == 0
+    assert _flag(o.calls[0][1], "--height") == "564.808"
+
+
+def test_apply_drops_the_pin_once_the_journal_holds_it(uptime_derived):
+    from receivers.cli.onboard_journal import plan_path
+
+    o = uptime_derived
+    assert o.go(apply=False) == 0
+    assert plan_path("GRNV").exists()
+    assert o.go(apply=True) == 0
+    assert not plan_path("GRNV").exists()
