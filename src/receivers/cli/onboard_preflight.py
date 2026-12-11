@@ -62,6 +62,8 @@ class Lookup(Protocol):
 
     def open_parent(self, id_entity: int) -> Optional[Parent]: ...
 
+    def visits(self, id_entity: int) -> List[Dict[str, Any]]: ...
+
 
 def attr(entity: Dict[str, Any], code: str) -> Optional[str]:
     """Currently-open value of ``code`` on an entity payload."""
@@ -151,6 +153,11 @@ class TosLookup:
         # Re-read by id: the search hit is not guaranteed to carry attributes.
         entity = self._get(f"/entity/{int(found['id_entity'])}/")
         return entity if isinstance(entity, dict) else found
+
+    def visits(self, id_entity: int) -> List[Dict[str, Any]]:
+        """The entity's vitjun records (flat TOS-UI shape)."""
+        found = self._get(f"/maintenances/id_entity/{int(id_entity)}")
+        return found if isinstance(found, list) else []
 
     def open_parent(self, id_entity: int) -> Optional[Parent]:
         history = self._get(f"/entity/parent_history/{int(id_entity)}")
@@ -396,3 +403,37 @@ def already_installed(
         return None
     parent = look.open_parent(int(dev["id_entity"]))
     return parent is not None and parent[0] == station_eid
+
+
+def find_install_visit(
+    look: Lookup, sid: str, start: str, work: str
+) -> Tuple[Optional[str], Optional[int]]:
+    """State of the install visit in TOS: ``(state, id_maintenance)``.
+
+    ``add_maintenance_visit`` is POST + GET + PUT, so a run that died part-way
+    can leave a visit behind. ``state`` is:
+
+    * ``"done"``    — a visit at ``start`` with this work text exists;
+    * ``"partial"`` — a visit at ``start`` with NO work text (the POST landed,
+      the PUT did not) — never re-run blindly, that makes a second visit;
+    * ``"absent"``  — nothing at the instant;
+    * ``None``      — cannot tell (station not found).
+
+    A bare-date ``start`` is noon, as ``cfg visit`` stores it.
+    """
+    station_eid = look.gps_station(sid)
+    if station_eid is None:
+        return None, None
+    want = (start if "T" in start else f"{start}T12:00:00")[:19]
+    partial: Optional[int] = None
+    for v in look.visits(station_eid):
+        if str(v.get("start_time") or "")[:19] != want:
+            continue
+        text = (v.get("work") or "").strip()
+        if text == work:
+            return "done", v.get("id")
+        if not text and partial is None:
+            partial = v.get("id")
+    if partial is not None:
+        return "partial", partial
+    return "absent", None

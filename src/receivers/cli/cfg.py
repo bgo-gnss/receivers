@@ -7114,6 +7114,13 @@ Examples:
         help="Participant emails for the vitjun.",
     )
     rm.add_argument(
+        "--no-vitjun",
+        dest="no_vitjun",
+        action="store_true",
+        help="Create NO vitjun — the caller records the visit itself "
+        "(onboard-station writes one install visit for every device).",
+    )
+    rm.add_argument(
         "--warehouse",
         dest="warehouse",
         metavar="LOCATION_NAME",
@@ -8780,6 +8787,7 @@ def cmd_cfg_replace_modem(args) -> int:
             warehouse=args.warehouse,
             dry_run=dry_run,
             cfg_path=_cfg_path,
+            skip_vitjun=bool(getattr(args, "no_vitjun", False)),
         )
     except CfgOperationError as exc:
         print(f"❌ {exc}", file=sys.stderr)

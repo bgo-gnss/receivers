@@ -801,7 +801,13 @@ STEP_KEYS = {
     "antenna cable length (site log §4)": "antenna-cable-length",
     "router (modem)": "modem",
     "SIM": "sim",
+    "install visit": "install-visit",
 }
+
+#: The ONE vitjun an onboarding records (bgo, 2026-12-10). Every device step
+#: runs with --no-vitjun; this visit, dated at the install instant with the
+#: manifest participants, is the record that somebody installed the station.
+INSTALL_VISIT_WORK = "Station {sid} install"
 
 
 class Step:
@@ -1002,6 +1008,7 @@ def build_plan(
             start,
             "--participants",
             participants,
+            "--no-vitjun",
         ] + no_dry
         steps.append(Step("receiver install", argv))
         cutoff = rx.get("elevation_cutoff")
@@ -1042,7 +1049,7 @@ def build_plan(
         # exactly one radome shares the antenna's join, which is never true in
         # a stocked warehouse — and with `radome: NONE` it could still move an
         # unrelated unit. The radome is installed explicitly, by serial, below.
-        argv += ["--no-radome", "--participants", participants]
+        argv += ["--no-radome", "--participants", participants, "--no-vitjun"]
         argv += no_dry
         steps.append(Step("antenna install", argv, f"model={ant.get('model') or '?'}"))
 
@@ -1060,6 +1067,7 @@ def build_plan(
                 start,
                 "--participants",
                 participants,
+                "--no-vitjun",
             ] + no_dry
             steps.append(
                 Step(
@@ -1158,6 +1166,7 @@ def build_plan(
             start,
             "--participants",
             participants,
+            "--no-vitjun",
         ] + no_dry
         steps.append(Step("router (modem)", argv))
     else:
@@ -1178,12 +1187,46 @@ def build_plan(
                 "--discover-phone-via",
                 str(router["discover_phone_via"]),
             ]
-        argv += ["--date", start, "--participants", participants] + no_dry
+        argv += ["--date", start, "--participants", participants, "--no-vitjun"]
+        argv += no_dry
         steps.append(Step("SIM", argv))
     else:
         steps.append(Step("SIM", [], "skipped: router.probe missing"))
 
-    return steps + attrs
+    # 8. The one install visit — LAST, so it records only what was installed
+    # and a failed device step never leaves a visit claiming more.
+    installed = []
+    if serial and rx_probe:
+        installed.append(f"receiver {rx_type} {serial}")
+    if ant.get("serial"):
+        a = f"antenna {ant.get('model') or '?'} {ant['serial']}"
+        radome = (ant.get("radome") or "").strip()
+        if radome and radome.upper() != "NONE":
+            a += f" + radome {radome} {ant.get('radome_serial') or '?'}"
+        installed.append(a)
+    if mon.get("height") is not None:
+        installed.append(f"monument {mon.get('model') or ''}".strip())
+    if router.get("probe"):
+        installed.append("router + SIM")
+    visit_argv = [
+        "visit",
+        "--station",
+        sid,
+        "--work",
+        INSTALL_VISIT_WORK.format(sid=sid),
+        "--date",
+        start,
+        "--type",
+        "onsite",
+        "--reason",
+        "change",
+        "--participants",
+        participants,
+    ]
+    if installed:
+        visit_argv += ["--comment", "; ".join(installed)]
+    visit = Step("install visit", visit_argv + no_dry, f"participants={participants}")
+    return steps + attrs + [visit]
 
 
 def _port_forward_step(m: Dict[str, Any], dry_run: bool) -> Optional[Step]:
@@ -1483,6 +1526,7 @@ def onboard_station(args: argparse.Namespace) -> int:
         INSTALL_STEPS,
         PreflightUnavailableError,
         already_installed,
+        find_install_visit,
         preflight,
     )
 
@@ -1893,6 +1937,42 @@ def onboard_station(args: argparse.Namespace) -> int:
                 )
                 journal.mark_done(step.key, step.argv)
                 continue
+        # The install visit is POST + GET + PUT: a run that died in it may
+        # have left the visit (or an empty one). Never write a second.
+        if resume and step.key == "install-visit" and journal.failed == step.key:
+            work = INSTALL_VISIT_WORK.format(sid=sid)
+            try:
+                state, vid = find_install_visit(_tos_lookup(), sid, start, work)
+            except PreflightUnavailableError:
+                state, vid = None, None
+            if state == "done":
+                warn(
+                    f"\n⚠️  [{i}/{len(plan)}] {step.title}: visit {vid} is already "
+                    "in TOS — the last run wrote it. Marking it done."
+                )
+                journal.mark_done(step.key, step.argv)
+                continue
+            if state in ("partial", None):
+                fix = (
+                    f"receivers cfg visit --id {vid} --work '{work}' "
+                    f"--participants {_flag(step.argv, '--participants')} --no-dry-run"
+                    if vid is not None
+                    else f"receivers cfg visit --station {sid} --history id"
+                )
+                warn(
+                    f"\n❌ [{i}/{len(plan)}] {step.title}: "
+                    + (
+                        f"visit {vid} at {start} has no work text — the last run "
+                        "died half-way through writing it."
+                        if state == "partial"
+                        else "cannot read the station's visits from TOS."
+                    )
+                    + "\n   Re-running would write a second visit. Check it, then:\n"
+                    f"     {fix}\n"
+                    f"     receivers cfg onboard-station --manifest {args.manifest} "
+                    "--no-dry-run --resume --mark-done install-visit"
+                )
+                return 1
         say(f"\n{'─' * 60}\n[{i}/{len(plan)}] {step.title}\n{'─' * 60}")
         # Recorded BEFORE the run: a Ctrl-C or dropped SSH mid-verb then
         # resumes exactly like a failure (half-written-install detection).

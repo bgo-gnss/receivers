@@ -2017,6 +2017,25 @@ def test_replace_modem_fresh_install_no_old():
     assert result.vitjun_id == 9999
 
 
+def test_replace_modem_skip_vitjun_writes_no_visit():
+    """onboard-station records ONE install visit; the modem step must not
+    write its own (SVHC 2026-12-10: visit 6020, participants empty)."""
+    w = _telemetry_writer(old_child_id=None)
+    result = replace_modem(
+        "GSIG",
+        new_serial="6224E2844118",
+        new_model="Milesight UR32L",
+        date="2026-12-10T14:34:12",
+        writer=w,
+        dry_run=False,
+        skip_vitjun=True,
+    )
+    w.create_device.assert_called_once()
+    w.create_entity_connection.assert_called_once()
+    w.add_maintenance_visit.assert_not_called()
+    assert result.vitjun_id is None
+
+
 def test_replace_modem_swaps_old_to_warehouse():
     """Existing modem → new created + old moved to B9 with status transition."""
     w = _telemetry_writer(
