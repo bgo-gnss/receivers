@@ -3065,6 +3065,7 @@ def cmd_cfg_add_monument(args) -> int:
             status=getattr(args, "status", None),
             force=args.force,
             dry_run=dry_run,
+            foundation_depth=getattr(args, "foundation_depth", None),
         )
     except CfgOperationError as e:
         print(f"❌ {e}", file=sys.stderr)
@@ -5643,6 +5644,12 @@ Examples:
             "exist — set it on the install with "
             "`move-device --subtype monument --antenna-height …`."
         ),
+    )
+    add_mon.add_argument(
+        "--foundation-depth",
+        metavar="METRES",
+        help="Site-log §1 foundation depth (Dýpt undirstöðu), measured. Written "
+        "with the install, together with antenna_offset_north/east = 0.0.",
     )
     add_mon.add_argument(
         "--status",

@@ -157,3 +157,63 @@ def test_audit_log_op_creations_writes_model(tmp_path):
     assert rec["model"] == "GPS stál-fjórfótur"
     assert rec["id_entity"] == 21609
     assert rec["source"] == "receivers cfg add-monument"
+
+
+# ---------------------------------------------------------------------------
+# Install-scoped geometry (SVHC 2026-12-10: the new monument was flagged for
+# antenna_offset_north/east + foundation_depth until fixed by hand)
+# ---------------------------------------------------------------------------
+
+
+def _upserts(w):
+    return {
+        c.args[1]: (c.args[2], c.args[3])
+        for c in w.upsert_attribute_value.call_args_list
+    }
+
+
+def test_add_monument_opens_the_offsets_on_the_install():
+    w = _writer()
+    add_monument(w, station_id="VOTT", height="0.0", date_start="2026-12-10T14:34:12")
+    up = _upserts(w)
+    assert up["antenna_offset_north"] == ("0.0", "2026-12-10T14:34:12")
+    assert up["antenna_offset_east"] == ("0.0", "2026-12-10T14:34:12")
+    assert all(c.args[0] == 50010 for c in w.upsert_attribute_value.call_args_list)
+
+
+def test_add_monument_writes_a_measured_foundation_depth():
+    w = _writer()
+    add_monument(
+        w,
+        station_id="VOTT",
+        height="0.0",
+        date_start="2026-12-10T14:34:12",
+        foundation_depth="1.0",
+    )
+    assert _upserts(w)["foundation_depth"] == ("1.0", "2026-12-10T14:34:12")
+
+
+def test_add_monument_never_guesses_foundation_depth():
+    w = _writer()
+    r = add_monument(w, station_id="VOTT", height="0.0", date_start="2026-12-10")
+    assert "foundation_depth" not in _upserts(w)
+    assert "foundation_depth" in r.tos_changes["install_attrs"]["missing"]
+
+
+def test_add_monument_cli_passes_foundation_depth(monkeypatch):
+    from receivers.cfg import operations as ops
+    from receivers.cli import cfg as cfgmod
+    from receivers.cli import onboard_station as mod
+
+    seen = {}
+
+    def fake(writer, **kw):
+        seen.update(kw)
+        raise ops.CfgOperationError("stop here")
+
+    monkeypatch.setattr(ops, "add_monument", fake)
+    ns = mod._build_cfg_parser().parse_args(
+        ["cfg", "add-monument", "--station", "VOTT", "--foundation-depth", "1.0"]
+    )
+    assert cfgmod.cmd_cfg_add_monument(ns) == 1
+    assert seen.get("foundation_depth") == "1.0"

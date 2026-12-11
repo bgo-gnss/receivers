@@ -792,7 +792,6 @@ STEP_KEYS = {
     "radome install (site log §4)": "radome-install",
     "antenna reference point (site log §4)": "antenna-arp",
     "monument": "monument",
-    "monument foundation depth (site log §1)": "monument-depth",
     "monument inscription (site log §1)": "monument-inscription",
     "monument marker description (site log §1)": "monument-marker",
     "fracture spacing (site log §1)": "fracture-spacing",
@@ -943,7 +942,8 @@ def build_plan(
         attrs.append(
             Step(
                 "tectonic plate (site log §2)",
-                ["set", sid, "tectonic_plate", PLATE_NAMES[plate]] + no_dry,
+                ["set", sid, "tectonic_plate", PLATE_NAMES[plate], "--date", start]
+                + no_dry,
                 runner="tos",
             )
         )
@@ -962,7 +962,7 @@ def build_plan(
         attrs.append(
             Step(
                 "fracture spacing (site log §1)",
-                ["set", sid, "fracture_spacing", fracture] + no_dry,
+                ["set", sid, "fracture_spacing", fracture, "--date", start] + no_dry,
                 runner="tos",
             )
         )
@@ -1114,21 +1114,14 @@ def build_plan(
         ]
         if mon.get("model"):
             argv += ["--model", mon["model"]]
+        # add-monument opens the install geometry itself: offsets 0.0 and
+        # this measured depth, all at the install instant.
+        if mon.get("foundation_depth") is not None:
+            argv += ["--foundation-depth", str(mon["foundation_depth"])]
         argv += no_dry
         steps.append(Step("monument", argv))
         # add-monument has no flag for these; set-attr dates them from the
         # monument's install (= start).
-        if mon.get("foundation_depth") is not None:
-            attrs.append(
-                _set_attr_step(
-                    sid,
-                    "monument",
-                    "foundation_depth",
-                    mon["foundation_depth"],
-                    "monument foundation depth (site log §1)",
-                    no_dry,
-                )
-            )
         if mon.get("inscription"):
             attrs.append(
                 _set_attr_step(

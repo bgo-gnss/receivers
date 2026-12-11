@@ -103,3 +103,9 @@ def test_warehouse_serial_is_not_synthetic(writer):
     r = add_monument(writer, warehouse=WAREHOUSE, serial="M-003", dry_run=False)
     assert r.tos_changes["synthetic_serial"] is False
     assert r.serial == "M-003"
+
+
+def test_warehouse_intake_opens_no_install_geometry(writer):
+    """A mark on a shelf has no offsets — those open on the station join."""
+    add_monument(writer, warehouse=WAREHOUSE, serial="M-002", date_start="2026-08-05")
+    writer.upsert_attribute_value.assert_not_called()

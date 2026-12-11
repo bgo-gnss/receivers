@@ -955,6 +955,7 @@ def add_monument(
     status: Optional[str] = None,
     force: bool = False,
     dry_run: bool = True,
+    foundation_depth: Optional[str] = None,
 ) -> OperationResult:
     """Create a monument (survey mark/pillar) in TOS and join it to a station.
 
@@ -1128,6 +1129,24 @@ def add_monument(
             "child": int(mid),
             "response": join,
         }
+        # Install-scoped geometry, as move-device opens it on a join: both
+        # offsets (0.0) and foundation_depth when measured. Without this every
+        # monument this verb created was born flagged by the audit for
+        # antenna_offset_north/east (SVHC 2026-12-10, fixed by hand).
+        if not warehouse:
+            result.tos_changes["install_attrs"] = open_install_scoped_attrs(
+                w,
+                int(mid),
+                "monument",
+                eff_date,
+                values={
+                    "monument_height": (str(height) if height is not None else "0.0"),
+                    "foundation_depth": (
+                        str(foundation_depth) if foundation_depth is not None else None
+                    ),
+                },
+                dry_run=dry_run,
+            )
     else:
         result.tos_changes["monument_join"] = {
             "joined": False,

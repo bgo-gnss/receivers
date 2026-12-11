@@ -177,7 +177,6 @@ def test_build_plan_full_sequence():
         "antenna reference point (site log §4)",
         "antenna cable type (site log §4)",
         "antenna cable length (site log §4)",
-        "monument foundation depth (site log §1)",
         "monument inscription (site log §1)",
         "monument marker description (site log §1)",
         "install visit",
@@ -213,8 +212,9 @@ def test_build_plan_shares_one_install_instant():
             if flag in step.argv:
                 assert _flag(step.argv, flag) == START, step.title
                 dated += 1
-    # station, intake, receiver, antenna, radome, monument, modem, SIM, visit
-    assert dated == 9
+    # station, intake, receiver, antenna, radome, monument, modem, SIM, visit,
+    # plate, fracture spacing
+    assert dated == 11
 
 
 def test_antenna_step_never_infers_the_radome():
@@ -244,12 +244,15 @@ def test_radome_none_gets_no_radome_step_but_still_no_radome_flag():
 def test_tectonic_plate_goes_through_tos_with_the_renderer_spelling():
     step = {s.title: s for s in _full_plan()}["tectonic plate (site log §2)"]
     assert step.runner == "tos"
-    # Undated: tos station set dates it from the station's date_start.
+    # Dated EXPLICITLY at the install instant: tostools used to cut the
+    # station's date_start to the day (SVHC 2026-12-10: written at 00:00).
     assert step.argv == [
         "set",
         "GRNV",
         "tectonic_plate",
         "North America",
+        "--date",
+        START,
         "--no-dry-run",
     ]
 
@@ -269,12 +272,9 @@ def test_device_attribute_steps_carry_no_intent_and_no_date():
             assert "--change" not in step.argv and "--correct" not in step.argv
             assert "--date" not in step.argv
     by_title = {s.title: s for s in _full_plan()}
-    fd = by_title["monument foundation depth (site log §1)"].argv
-    assert (_flag(fd, "--subtype"), _flag(fd, "--field"), _flag(fd, "--value")) == (
-        "monument",
-        "foundation_depth",
-        "1.5",
-    )
+    # foundation_depth rides add-monument now (opened with the offsets).
+    assert "monument foundation depth (site log §1)" not in by_title
+    assert _flag(by_title["monument"].argv, "--foundation-depth") == "1.5"
 
 
 def test_every_step_parses_through_the_real_parser():
