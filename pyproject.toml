@@ -163,7 +163,18 @@ dependencies = [
     # Verified cross-package before bumping: receivers 4670 passed / 1 failed
     # (test_transaction_audit — truncation_scan.py:166, pre-existing at
     # 0b48147) against this SHA via the editable mamba env.
-    "tostools @ git+https://github.com/bgo-gnss/tostools@52fccd1",
+    # @7bf1526 (2026-12-11) — station set + audit apply keep the time of day:
+    #   * `tos station set` cut every date to YYYY-MM-DD (even --date), and
+    #     `tos audit apply` add-attribute did the same, so a new station's plate,
+    #     fracture spacing, GPS/GLO and monument values landed at 00:00, hours
+    #     before its date_start (SVHC 2026-12-10). A midnight legacy date_start
+    #     still yields a bare date, so existing stations behave as before.
+    #   * onboard-station now passes --date <install instant> to station set.
+    # Verified cross-package before bumping: receivers 4787 passed / 1 failed
+    # (test_transaction_audit — truncation_scan.py:166, pre-existing) against
+    # this SHA via the editable mamba env. tostools' own CI is red on
+    # test_sitelog_oracle[AUST] since 2026-11-28 (TOS data, see todo).
+    "tostools @ git+https://github.com/bgo-gnss/tostools@7bf1526",
     # gps_parser main @257a2ee: passive-station schema (2c5b428) + canonical
     # module-level parse_station_role (257a2ee) — the API config_utils imports.
     "gps-parser @ git+https://github.com/bgo-gnss/gps_parser@257a2ee",
