@@ -351,3 +351,70 @@ def test_radome_serial_override_at_a_station():
         date_start="2021-03-25",
     )
     assert res.tos_changes["radome_serial"] == "RAD-99"
+
+
+def test_a_station_install_opens_the_antenna_geometry(monkeypatch):
+    """Azimuth + both offsets, as move-device opens them on a join — the
+    onboarding creates an unknown-serial antenna with this verb, not move-device."""
+    from receivers.cfg import operations
+
+    seen = []
+    monkeypatch.setattr(
+        operations,
+        "open_install_scoped_attrs",
+        lambda w, eid, subtype, date, **kw: seen.append((eid, subtype, date, kw)) or {},
+    )
+    res = add_antenna(
+        _writer(),
+        station_id="SEY9",
+        model="SEPPOLANT_X_MF",
+        date_start="2021-03-25T14:00:00",
+        azimuth="2.5",
+    )
+    assert seen == [
+        (
+            50001,
+            "antenna",
+            "2021-03-25T14:00:00",
+            {"values": {"azimuth": "2.5"}, "dry_run": True},
+        )
+    ]
+    assert "install_attrs" in res.tos_changes
+    seen.clear()
+    add_antenna(_writer(), station_id="SEY9", model="SEPPOLANT_X_MF")
+    assert seen[0][3]["values"] == {"azimuth": None}  # → the 0.0 default
+
+
+def test_a_warehouse_intake_opens_no_geometry(monkeypatch):
+    from receivers.cfg import operations
+
+    seen = []
+    monkeypatch.setattr(
+        operations, "open_install_scoped_attrs", lambda *a, **k: seen.append(a) or {}
+    )
+    monkeypatch.setattr(operations, "_b9_eid", lambda w, warehouse=None: 4)
+    add_antenna(
+        _writer(), warehouse="B9 - Kjallari - Jörð", model="SEPPOLANT_X_MF", serial="X1"
+    )
+    assert seen == []
+
+
+def test_cli_refuses_azimuth_at_warehouse_intake(capsys):
+    from receivers.cli.onboard_station import _build_cfg_parser
+
+    args = _build_cfg_parser().parse_args(
+        [
+            "cfg",
+            "add-antenna",
+            "--warehouse",
+            "B9 - Kjallari - Jörð",
+            "--model",
+            "SEPPOLANT_X_MF",
+            "--serial",
+            "X1",
+            "--azimuth",
+            "2.5",
+        ]
+    )
+    assert args.func(args) == 2
+    assert "--azimuth is meaningless" in capsys.readouterr().err

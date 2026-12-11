@@ -252,18 +252,39 @@ pending Síminn's record of the MSISDN; the dead modem SMS subsystem had no USSD
 from one manifest (`--help` prints a template). It delegates to the same verbs
 and is dry-run by default.
 
+**Device intake by serial (before the plan is built).** Each serial is looked
+up in TOS. Absent → the run takes it in first: `add-receiver` for the probed
+receiver, `add-antenna --warehouse "B9 - Kjallari - Jörð"` for the antenna
+(with its radome when that is missing too), dated one minute before the install
+so the warehouse join is a real period. An antenna with no `serial` in the
+manifest is created **at the station** with `add-antenna --station` and the
+synthetic `antenna-<STID>-<YYYYMMDD>` serial (TOS's search cannot find
+hyphen-and-digit strings, so a synthetic unit could never be moved out of a
+warehouse by serial); its radome is created beside it, or moved if TOS holds
+its serial. `receiver.in_tos` is no longer needed.
+
+**A near match stops the run** (bgo, 2026-12-11). TOS's lookup is an exact
+string match, so a typo on either side reads as "absent" and would create a
+second unit. Before creating anything the run searches again for the same
+serial up to spelling noise (case, spaces, `-_/.`, an `SN` prefix, leading
+zeros) and for the exact serial under another device type. Any hit is an
+error naming the TOS unit and its id — fix the manifest or TOS, never create
+beside it. The ways a real unit is still missed: TOS's search index lags a
+device created minutes earlier, and a radome whose antenna is stocked but which
+is itself absent has no intake verb (an error, not a guess).
+
 **TOS preflight (both modes, before step 1).** Step 1 creates a land site that
 cannot be deleted, so the inputs every later step needs are checked first:
-the marker is free in TOS; the receiver serial is absent if it will be intaken,
-or present when `receiver.in_tos: true`; the antenna and radome exist under
-the right subtype, sit in a warehouse rather than at a station, and carry the
-manifest's `antenna.model` / `antenna.radome`; the antenna's reference point
-does not already hold a different value. The router is not checked
+the marker is free in TOS; a stocked receiver, antenna and radome sit in a
+warehouse rather than at a station and carry the manifest's `antenna.model` /
+`antenna.radome`; the antenna's reference point does not already hold a
+different value. The router is not checked
 (`replace-modem` creates or reuses the modem itself). A TOS read failure
 **fails the run** — it never counts as "no problems found". Dry-run prints the
 findings and exits 2 on any error; the real run refuses to start.
-`--skip-preflight` (real run only) is the escape hatch for TOS's fuzzy serial
-search missing a device that exists.
+`--skip-preflight` (real run only) skips both the intake lookup and the
+preflight: every device is then assumed stocked, except the receiver (taken in
+unless `receiver.in_tos`).
 
 **Resume.** The real run journals to
 `~/.cache/gps_receivers/onboard/<SID>.json` (`$XDG_CACHE_HOME`): the install
@@ -275,15 +296,18 @@ finished steps.
 
 - A fresh run refuses while a journal exists; `--resume` refuses without one.
 - `--resume` refuses when the manifest changed under a finished step (the
-  recorded argv differs). Fixing the step that failed is allowed.
+  recorded argv differs). Fixing the step that failed is allowed. Intake steps
+  are exempt: their argv depends on what TOS held when they were planned.
 - If the failed step was a `move-device` that joined the device and then died
   (e.g. on the vitjun), resume sees the open join, marks it done and tells you
   to check the vitjun/install attributes by hand.
 - `--mark-done KEY…` (with `--resume`) records steps you finished by hand. The
-  keys are `station`, `receiver-intake`, `receiver-install`, `antenna-install`,
-  `radome-install`, `monument`, `modem`, `sim`, `plate`, `antenna-arp`,
-  `monument-depth`, `monument-inscription`. The failure message names the one
-  that failed.
+  keys are `port-forwards`, `station`, `plate`, `receiver-intake`,
+  `receiver-install`, `antenna-intake`, `antenna-install`, `radome-install`,
+  `antenna-arp`, `monument`, `monument-inscription`, `monument-marker`,
+  `fracture-spacing`, `receiver-cutoff`, `antenna-cable-type`,
+  `antenna-cable-length`, `modem`, `sim`, `install-visit`. The failure message
+  names the one that failed.
 - If step 1 itself fails after creating the station, the preflight refuses the
   resume (marker taken): finish its stations.cfg section by hand, then
   `--resume --mark-done station`.

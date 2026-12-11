@@ -2924,6 +2924,13 @@ def cmd_cfg_add_antenna(args) -> int:
     # An ARP height is the antenna's offset above the monument — it exists only
     # once the unit is on a mast. Meaningless on a shelf, so refuse it at intake
     # rather than recording an install property against a warehouse.
+    if args.warehouse and getattr(args, "azimuth", None) is not None:
+        print(
+            "❌ --azimuth is meaningless for warehouse intake — set it on the "
+            "install (`cfg move-device --subtype antenna --azimuth …`).",
+            file=sys.stderr,
+        )
+        return 2
     if args.warehouse and getattr(args, "antenna_height", None):
         print(
             "❌ --antenna-height is meaningless for warehouse intake: the ARP "
@@ -2961,6 +2968,7 @@ def cmd_cfg_add_antenna(args) -> int:
             comment=args.comment,
             force=args.force,
             dry_run=dry_run,
+            azimuth=getattr(args, "azimuth", None),
         )
     except CfgOperationError as e:
         print(f"❌ {e}", file=sys.stderr)
@@ -5510,6 +5518,14 @@ Examples:
         help=(
             "Antenna ARP height in metres (RINEX 'ANTENNA: DELTA H'). Omit if "
             "unknown — the antenna is created without it (DELTA H defaults to 0.0)."
+        ),
+    )
+    add_ant.add_argument(
+        "--azimuth",
+        metavar="DEG",
+        help=(
+            "Antenna azimuth (Áttarhorn) at a station install; default 0.0. "
+            "Meaningless with --warehouse."
         ),
     )
     add_ant.add_argument(

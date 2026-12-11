@@ -166,6 +166,7 @@ def test_build_plan_full_sequence():
         "station + site + stations.cfg",
         "receiver warehouse intake",
         "receiver install",
+        "antenna warehouse intake",
         "antenna install",
         "radome install (site log §4)",
         "monument",
@@ -183,7 +184,8 @@ def test_build_plan_full_sequence():
     ]
     # Every write-capable step commits in apply mode.
     for step in plan:
-        assert "--no-dry-run" in step.argv, step.title
+        if step.argv:  # an intake TOS does not need is a skipped step
+            assert "--no-dry-run" in step.argv, step.title
     # The receiver install uses the probed serial.
     assert _flag(plan[2].argv, "--serial") == "4108674"
 
@@ -210,7 +212,10 @@ def test_build_plan_shares_one_install_instant():
     for step in _full_plan():
         for flag in ("--date", "--date-start"):
             if flag in step.argv:
-                assert _flag(step.argv, flag) == START, step.title
+                # A warehouse intake is dated a minute BEFORE the install, so
+                # its warehouse join is not a zero-length period.
+                want = "2026-11-25T11:59:00" if "intake" in step.title else START
+                assert _flag(step.argv, flag) == want, step.title
                 dated += 1
     # station, intake, receiver, antenna, radome, monument, modem, SIM, visit,
     # plate, fracture spacing
@@ -405,7 +410,13 @@ class FakeLookup:
         #: station id_entity → vitjun records (flat TOS-UI shape)
         self.visit_rows: dict = {}
         self.parents = {100: self.WAREHOUSE, 101: self.WAREHOUSE}
+        #: serial → [(id_entity, subtype, stored serial)] for near()
+        self.near_hits: dict = {}
         self.fail = False
+
+    def near(self, serial):
+        self._check()
+        return list(self.near_hits.get(serial, []))
 
     def _check(self):
         from receivers.cli.onboard_preflight import PreflightUnavailableError
@@ -1576,10 +1587,12 @@ def test_apply_reuses_the_dry_run_instant(uptime_derived):
     assert o.go(apply=True) == 0
     assert _station_start(o.calls) == "2026-12-10T14:34:11"
     dated = [a for _, a in o.calls if "--date" in a or "--date-start" in a]
-    assert all(
-        _flag(a, "--date" if "--date" in a else "--date-start") == "2026-12-10T14:34:11"
-        for a in dated
-    )
+    assert dated
+    for a in dated:
+        want = (
+            "2026-12-10T14:33:11" if a[0] == "add-receiver" else "2026-12-10T14:34:11"
+        )
+        assert _flag(a, "--date" if "--date" in a else "--date-start") == want, a[0]
     assert o.journal().start == "2026-12-10T14:34:11"
 
 
@@ -1948,3 +1961,305 @@ def test_milesight_serial_parser_finds_sn(monkeypatch):
 
     monkeypatch.setattr(milesight_api, "MilesightClient", Client)
     assert mod._milesight_serial("10.6.2.12") == "6224E2844118"
+
+
+# ---------------------------------------------------------------------------
+# Phase 5 — auto-intake by serial, refuse on a near match
+# ---------------------------------------------------------------------------
+
+
+def _intake(manifest=None, serial="4108674", done=(), look=None):
+    import copy
+
+    from receivers.cli.onboard_preflight import plan_intake
+
+    m = copy.deepcopy(manifest or FULL_MANIFEST)
+    return plan_intake(m, serial, set(done), look or FakeLookup())
+
+
+def _errs(findings):
+    return [f.text for f in findings if f.level == "error"]
+
+
+def test_canon_serial_collapses_spelling_noise():
+    from receivers.cli.onboard_preflight import canon_serial
+
+    assert canon_serial("sn 0015") == canon_serial("15") == canon_serial("0015")
+    assert canon_serial("S/N 3013482") == "3013482"
+    assert canon_serial("A-0390") == canon_serial("a0390")
+    assert canon_serial("00") == "0" and canon_serial("") == ""
+    assert canon_serial("4108674") != canon_serial("4108675")
+
+
+def test_a_receiver_tos_lacks_is_taken_in():
+    intake, findings = _intake()
+    assert "receiver" in intake and not findings
+
+
+def test_a_receiver_tos_holds_is_not_taken_in():
+    look = FakeLookup()
+    look.devices[("gnss_receiver", "4108674")] = _entity(7)
+    intake, findings = _intake(look=look)
+    assert "receiver" not in intake and not findings
+
+
+def test_a_stocked_antenna_and_radome_are_not_taken_in():
+    intake, findings = _intake()
+    assert not {"antenna", "radome", "antenna-station"} & intake and not findings
+
+
+@pytest.mark.parametrize(
+    "subtype, hit",
+    [
+        ("gnss_receiver", (7, "gnss_receiver", "SN 4108674")),  # spelled differently
+        ("gnss_receiver", (7, "antenna", "4108674")),  # same serial, wrong type
+    ],
+)
+def test_a_near_receiver_match_refuses_instead_of_creating(subtype, hit):
+    look = FakeLookup()
+    look.near_hits["4108674"] = [hit]
+    intake, findings = _intake(look=look)
+    assert "receiver" not in intake
+    (err,) = _errs(findings)
+    assert "Did you mean" in err and f"id {hit[0]}" in err and repr(hit[2]) in err
+
+
+def test_a_near_antenna_match_refuses_instead_of_creating():
+    look = FakeLookup()
+    del look.devices[("antenna", "0015")]
+    look.near_hits["0015"] = [(9, "antenna", "15")]
+    intake, findings = _intake(look=look)
+    assert "antenna" not in intake
+    assert any("'15'" in e and "id 9" in e for e in _errs(findings))
+
+
+def test_a_found_device_is_not_searched_for_near_matches():
+    look = FakeLookup()
+    look.near_hits["0015"] = [(9, "antenna", "15")]  # would refuse if consulted
+    _, findings = _intake(look=look)
+    assert not findings
+
+
+def test_an_exact_hit_the_exact_lookup_missed_still_refuses():
+    """The two searches disagree: never create beside a unit that may exist."""
+    look = FakeLookup()
+    del look.devices[("antenna", "0015")]
+    look.near_hits["0015"] = [(100, "antenna", "0015")]
+    intake, findings = _intake(look=look)
+    assert "antenna" not in intake and _errs(findings)
+
+
+def test_in_tos_with_no_such_receiver_is_an_error():
+    import copy
+
+    m = copy.deepcopy(FULL_MANIFEST)
+    m["receiver"]["in_tos"] = True
+    intake, findings = _intake(m)
+    assert "receiver" not in intake
+    assert any("in_tos" in e for e in _errs(findings))
+
+
+def test_a_missing_antenna_and_radome_are_taken_in_together():
+    look = FakeLookup()
+    look.devices.clear()
+    intake, findings = _intake(look=look)
+    assert {"antenna", "radome"} <= intake and not findings
+    plan = {s.title: s for s in _plan(intake)}
+    argv = plan["antenna warehouse intake"].argv
+    assert argv[:2] == ["add-antenna", "--warehouse"]
+    assert _flag(argv, "--serial") == "0015" and _flag(argv, "--model") == "SEPVC6150L"
+    assert (
+        _flag(argv, "--radome") == "SCIS" and _flag(argv, "--radome-serial") == "A0390"
+    )
+    assert _flag(argv, "--date-start") == "2026-11-25T11:59:00"
+    # ...and both are then installed by serial, like any stocked unit.
+    assert plan["antenna install"].argv[:3] == ["move-device", "--subtype", "antenna"]
+    assert _flag(plan["radome install (site log §4)"].argv, "--serial") == "A0390"
+
+
+def test_a_missing_antenna_with_a_stocked_radome_takes_in_the_antenna_only():
+    look = FakeLookup()
+    del look.devices[("antenna", "0015")]
+    intake, findings = _intake(look=look)
+    assert "antenna" in intake and "radome" not in intake and not findings
+    argv = {s.title: s for s in _plan(intake)}["antenna warehouse intake"].argv
+    assert _flag(argv, "--radome") == "NONE" and "--radome-serial" not in argv
+
+
+def test_a_missing_radome_under_a_stocked_antenna_is_an_error():
+    look = FakeLookup()
+    del look.devices[("radome", "A0390")]
+    intake, findings = _intake(look=look)
+    assert "radome" not in intake
+    assert any("no radome-only intake" in e for e in _errs(findings))
+
+
+def _plan(intake, manifest=None):
+    import copy
+
+    return build_plan(
+        copy.deepcopy(manifest or FULL_MANIFEST),
+        "4108674",
+        START,
+        False,
+        elevation_cutoff=0.0,
+        intake=intake,
+    )
+
+
+def _synthetic_manifest(**radome):
+    import copy
+
+    m = copy.deepcopy(FULL_MANIFEST)
+    del m["antenna"]["serial"]
+    m["antenna"].pop("radome_serial")
+    m["antenna"].update(radome)
+    return m
+
+
+def test_an_unknown_antenna_serial_is_created_at_the_station():
+    m = _synthetic_manifest()
+    intake, findings = _intake(m)
+    assert {"antenna-station", "radome"} <= intake and not findings
+    plan = {s.title: s for s in _plan(intake, m)}
+    argv = plan["antenna install"].argv
+    assert argv[:3] == ["add-antenna", "--station", "GRNV"]
+    assert "--serial" not in argv  # → synthetic antenna-GRNV-<date>
+    assert _flag(argv, "--date-start") == START
+    assert _flag(argv, "--radome") == "SCIS" and "--radome-serial" not in argv
+    assert _flag(argv, "--antenna-height") == "0.0083"
+    assert _flag(argv, "--azimuth") == "2.5"
+    assert not plan["antenna warehouse intake"].argv
+    assert not plan["radome install (site log §4)"].argv  # created with it
+    # The site-log attributes still land on the (open) antenna.
+    assert plan["antenna reference point (site log §4)"].argv
+
+
+def test_an_unknown_antenna_with_a_stocked_radome_moves_the_radome():
+    m = _synthetic_manifest(radome_serial="A0390")
+    intake, findings = _intake(m)
+    assert "radome" not in intake and not findings
+    plan = {s.title: s for s in _plan(intake, m)}
+    assert _flag(plan["antenna install"].argv, "--radome") == "NONE"
+    rad = plan["radome install (site log §4)"].argv
+    assert rad[:3] == ["move-device", "--subtype", "radome"]
+
+
+def test_an_unknown_antenna_with_a_new_radome_serial_creates_it():
+    m = _synthetic_manifest(radome_serial="B777")
+    intake, _ = _intake(m)
+    argv = {s.title: s for s in _plan(intake, m)}["antenna install"].argv
+    assert _flag(argv, "--radome-serial") == "B777"
+
+
+def test_manifest_allows_a_synthetic_antenna_but_needs_its_model(tmp_path):
+    import yaml
+
+    m = _synthetic_manifest()
+    m.pop("date_start", None)
+    load_manifest(_write_manifest(tmp_path, yaml.safe_dump(m, allow_unicode=True)))
+    del m["antenna"]["model"]
+    with pytest.raises(ValueError, match="antenna.model is required"):
+        load_manifest(_write_manifest(tmp_path, yaml.safe_dump(m, allow_unicode=True)))
+
+
+def test_intake_instant_is_a_minute_before_the_install():
+    from receivers.cli.onboard_station import intake_instant
+
+    assert intake_instant("2026-12-10T14:34:11") == "2026-12-10T14:33:11"
+    assert intake_instant("2026-12-10") == "2026-12-10T11:59:00"  # noon-promoted
+
+
+def test_dry_run_shows_the_intake_and_writes_nothing(orchestrated, capsys):
+    orchestrated.look.devices.clear()
+    assert orchestrated.go(apply=False) == 0
+    assert orchestrated.calls == []
+    out = capsys.readouterr().out
+    assert "antenna warehouse intake" in out and "add-antenna --warehouse" in out
+
+
+def test_apply_takes_in_then_installs(orchestrated):
+    orchestrated.look.devices.clear()
+    assert orchestrated.go(apply=True) == 0
+    verbs = [a[:3] for _, a in orchestrated.calls]
+    assert verbs.index(["add-antenna", "--warehouse", "B9 - Kjallari - Jörð"]) < (
+        verbs.index(["move-device", "--subtype", "antenna"])
+    )
+    assert "antenna-intake" in orchestrated.journal().completed
+
+
+def test_a_near_match_writes_nothing(orchestrated, capsys):
+    orchestrated.look.near_hits["4108674"] = [(7, "gnss_receiver", "4108674 ")]
+    for apply in (False, True):
+        assert orchestrated.go(apply=apply) == 2
+    assert orchestrated.calls == [] and orchestrated.journal() is None
+    assert "Did you mean" in capsys.readouterr().err
+
+
+def test_an_unreadable_tos_creates_nothing(orchestrated):
+    """A failed lookup must not read as 'nothing exists, take everything in'."""
+    orchestrated.look.fail = True
+    assert orchestrated.go(apply=True) == 1
+    assert orchestrated.calls == []
+
+
+def test_resume_after_an_intake_keeps_the_intake_done(orchestrated):
+    """The intake ran, then the install failed: the unit is in TOS now, and
+    the resume must neither re-take it in nor call its step drifted."""
+    look = orchestrated.look
+    look.devices.clear()
+    orchestrated.state["fail_at"] = (
+        5  # station, rx intake, rx install, ant intake, ANT INSTALL
+    )
+    assert orchestrated.go(apply=True) == 1
+    assert orchestrated.calls[-1][1][:3] == ["move-device", "--subtype", "antenna"]
+    # What the intake wrote is now in TOS.
+    look.devices[("gnss_receiver", "4108674")] = _entity(7)
+    look.install("gnss_receiver", "4108674", 7)
+    look.devices[("antenna", "0015")] = _entity(100, model="SEPVC6150L")
+    look.devices[("radome", "A0390")] = _entity(101, model="SCIS")
+    look.gps["GRNV"] = 500
+    look.names[500] = "Grenivík"
+    orchestrated.state["fail_at"] = None
+    n = len(orchestrated.calls)
+    assert orchestrated.go(apply=True, resume=True) == 0
+    rerun = [a[0] for _, a in orchestrated.calls[n:]]
+    assert "add-antenna" not in rerun and "add-receiver" not in rerun
+    assert orchestrated.journal().complete
+
+
+def test_tos_lookup_near_keeps_spelling_variants_and_their_type():
+    from receivers.cli import onboard_preflight as pf
+
+    look = pf.TosLookup.__new__(pf.TosLookup)
+    hits = [
+        {"code": "serial_number", "value_varchar": "SN 0015", "id_lvl_three": 9},
+        {"code": "serial_number", "value_varchar": "0015", "id_lvl_three": 100},
+        {"code": "serial_number", "value_varchar": "0016", "id_lvl_three": 11},
+        {"code": "name", "value_varchar": "0015", "id_lvl_three": 12},
+    ]
+    subtypes = {9: "antenna", 100: "radome"}
+
+    class W:
+        def _request(self, method, endpoint, **k):
+            if method == "POST":
+                assert endpoint == "/basic_search/"
+                return hits
+            return {"code_entity_subtype": subtypes[int(endpoint.split("/")[2])]}
+
+    look._w = W()
+    assert look.near("0015") == [(9, "antenna", "SN 0015"), (100, "radome", "0015")]
+
+
+def test_tos_lookup_near_turns_a_failed_search_into_unavailable():
+    from receivers.cli import onboard_preflight as pf
+
+    look = pf.TosLookup.__new__(pf.TosLookup)
+
+    class Boom:
+        def _request(self, *a, **k):
+            raise ConnectionError("no route to host")
+
+    look._w = Boom()
+    with pytest.raises(pf.PreflightUnavailableError):
+        look.near("0015")

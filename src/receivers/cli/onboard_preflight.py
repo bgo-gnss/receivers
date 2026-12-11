@@ -19,12 +19,21 @@ Unlike :func:`receivers.cli.onboard_station.clash_check`, a failed TOS lookup
 here is a failure, never an empty result: a preflight that degrades to "no
 problems found" when TOS is unreachable is no preflight at all.
 
+A device serial TOS does not hold is not an error any more: :func:`plan_intake`
+decides, before the plan is built, which devices the run creates. The one
+thing it never does is create a device next to a NEAR match — the same serial
+spelled differently (case, spacing, separators, leading zeros, an ``SN``
+prefix) or the exact serial under another device type. TOS's lookup is an
+exact string match, so a near match is how an existing unit looks when the
+manifest or TOS has a typo; creating a second one is the expensive mistake.
+
 The router/modem is not checked: ``replace-modem`` creates or reuses the
 modem from its own probe, and has its own guards.
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Protocol, Set, Tuple
 
@@ -63,6 +72,8 @@ class Lookup(Protocol):
     def open_parent(self, id_entity: int) -> Optional[Parent]: ...
 
     def visits(self, id_entity: int) -> List[Dict[str, Any]]: ...
+
+    def near(self, serial: str) -> List[Tuple[int, str, str]]: ...
 
 
 def attr(entity: Dict[str, Any], code: str) -> Optional[str]:
@@ -154,6 +165,43 @@ class TosLookup:
         entity = self._get(f"/entity/{int(found['id_entity'])}/")
         return entity if isinstance(entity, dict) else found
 
+    def near(self, serial: str) -> List[Tuple[int, str, str]]:
+        """Devices whose serial is ``serial`` up to :func:`canon_serial`.
+
+        ``(id_entity, subtype, stored serial)``, exact matches included (the
+        caller drops the one it already found). Read from the same fuzzy
+        ``/basic_search/`` the exact lookup uses, keeping every
+        ``serial_number`` hit rather than only the distance-0 one.
+        """
+        want = canon_serial(serial)
+        try:
+            hits = self._w._request(
+                "POST",
+                "/basic_search/",
+                data={"search_term": serial},
+                _force_send=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise PreflightUnavailableError(f"TOS serial search failed: {exc}") from exc
+        found: List[Tuple[int, str, str]] = []
+        seen: Set[int] = set()
+        for hit in hits if isinstance(hits, list) else []:
+            if not isinstance(hit, dict) or hit.get("code") != "serial_number":
+                continue
+            stored = str(hit.get("value_varchar") or "")
+            eid = hit.get("id_lvl_three")
+            if not eid or canon_serial(stored) != want or int(eid) in seen:
+                continue
+            seen.add(int(eid))
+            entity = self._get(f"/entity/{int(eid)}/")
+            subtype = (
+                str(entity.get("code_entity_subtype") or "?")
+                if isinstance(entity, dict)
+                else "?"
+            )
+            found.append((int(eid), subtype, stored))
+        return found
+
     def visits(self, id_entity: int) -> List[Dict[str, Any]]:
         """The entity's vitjun records (flat TOS-UI shape)."""
         found = self._get(f"/maintenances/id_entity/{int(id_entity)}")
@@ -178,6 +226,21 @@ class TosLookup:
 
 def _norm(value: Any) -> str:
     return " ".join(str(value).split()).upper()
+
+
+def canon_serial(value: Any) -> str:
+    """A serial with the spelling noise removed, for near-match detection.
+
+    Upper-cased; spaces, ``-``, ``_``, ``/`` and ``.`` dropped; an ``SN``/``S/N``
+    prefix dropped; leading zeros dropped. ``"sn 0015"`` and ``"15"`` collide
+    on purpose. Only ever used to REFUSE, never to accept a match.
+    """
+    text = re.sub(r"[\s\-_/.]", "", str(value).upper())
+    if text.startswith("SN") and len(text) > 2:
+        text = text[2:]
+    if not text:
+        return ""
+    return text.lstrip("0") or "0"
 
 
 _FUZZY = (
@@ -265,11 +328,140 @@ def _check_warehoused(
     return dev
 
 
+#: What :func:`plan_intake` may decide to create. ``antenna`` / ``radome``
+#: are warehouse intakes (real serials, then moved like any stocked unit);
+#: ``antenna-station`` is an antenna with no known serial, created straight
+#: at the station with the synthetic ``antenna-<STID>-<YYYYMMDD>`` serial —
+#: TOS's search cannot find hyphen-and-digit strings, so a synthetic unit
+#: could never be moved out of a warehouse by serial.
+INTAKE_KINDS = ("receiver", "antenna", "radome", "antenna-station")
+
+
+def _absent(
+    look: Lookup, *, what: str, subtype: str, serial: str, out: List[Finding]
+) -> Optional[bool]:
+    """``True`` = safe to create, ``False`` = exists, ``None`` = near match."""
+    if look.device(subtype, serial) is not None:
+        return False
+    # Every hit counts, the exact serial included: the exact lookup said no,
+    # so an exact hit here means the two searches disagree — refuse, never
+    # create beside it.
+    near = look.near(serial)
+    if not near:
+        return True
+    seen = "; ".join(f"{st} {stored!r} (id {eid})" for eid, st, stored in near)
+    out.append(
+        Finding(
+            "error",
+            f"{what} {serial!r} is not in TOS as a {subtype}, but TOS has {seen}. "
+            "Did you mean that one? Fix the serial in the manifest (or in TOS) — "
+            "the onboarding will not create a second unit next to a near match",
+        )
+    )
+    return None
+
+
+def plan_intake(
+    m: Dict[str, Any],
+    serial: str,
+    done: Set[str],
+    look: Lookup,
+) -> Tuple[Set[str], List[Finding]]:
+    """Decide which devices the run creates (see :data:`INTAKE_KINDS`).
+
+    Runs BEFORE the plan is built, since the plan's steps depend on it. A
+    device whose intake step is already journaled stays in the set, so its
+    step keeps showing as done on resume.
+
+    Raises:
+        PreflightUnavailableError: a TOS read failed.
+    """
+    out: List[Finding] = []
+    intake: Set[str] = set()
+    rx = m.get("receiver") or {}
+    ant = m.get("antenna") or {}
+
+    if serial and "receiver-install" not in done:
+        if "receiver-intake" in done:
+            intake.add("receiver")
+        else:
+            absent = _absent(
+                look, what="receiver", subtype="gnss_receiver", serial=serial, out=out
+            )
+            if absent and rx.get("in_tos"):
+                out.append(
+                    Finding(
+                        "error",
+                        f"manifest says receiver.in_tos but no gnss_receiver "
+                        f"{serial!r} is in TOS — drop in_tos to have it taken in, "
+                        "or find the unit TOS holds",
+                    )
+                )
+            elif absent:
+                intake.add("receiver")
+
+    ant_serial = str(ant.get("serial") or "").strip()
+    radome = (ant.get("radome") or "").strip()
+    has_radome = bool(radome) and radome.upper() != "NONE"
+    radome_serial = str(ant.get("radome_serial") or "").strip()
+
+    if not ant_serial and ant.get("model"):
+        intake.add("antenna-station")
+        # A radome with a known serial is moved if TOS has it; otherwise
+        # add-antenna creates it beside the antenna (synthetic when no serial).
+        if (
+            has_radome
+            and "antenna-install" not in done
+            and "radome-install" not in done
+        ):
+            if not radome_serial:
+                intake.add("radome")
+            else:
+                absent = _absent(
+                    look, what="radome", subtype="radome", serial=radome_serial, out=out
+                )
+                if absent:
+                    intake.add("radome")
+        return intake, out
+
+    if ant_serial and "antenna-install" not in done:
+        if "antenna-intake" in done:
+            intake.add("antenna")
+        else:
+            absent = _absent(
+                look, what="antenna", subtype="antenna", serial=ant_serial, out=out
+            )
+            if absent:
+                intake.add("antenna")
+    if (
+        has_radome
+        and radome_serial
+        and "radome-install" not in done
+        and "antenna-intake" not in done
+    ):
+        absent = _absent(
+            look, what="radome", subtype="radome", serial=radome_serial, out=out
+        )
+        if absent and "antenna" in intake:
+            intake.add("radome")  # taken in together with its antenna
+        elif absent:
+            out.append(
+                Finding(
+                    "error",
+                    f"radome {radome_serial!r} is not in TOS but its antenna "
+                    f"{ant_serial!r} is — there is no radome-only intake. Register "
+                    "it in TOS first (TOS UI), or fix the serial in the manifest",
+                )
+            )
+    return intake, out
+
+
 def preflight(
     m: Dict[str, Any],
     serial: str,
     done: Set[str],
     look: Lookup,
+    intake: Optional[Set[str]] = None,
 ) -> List[Finding]:
     """Check the manifest's TOS inputs. ``done`` = step keys already written.
 
@@ -315,8 +507,10 @@ def preflight(
         )
 
     # -- receiver -----------------------------------------------------------
+    if intake is None:  # legacy callers: the receiver is taken in unless in_tos
+        intake = set() if rx.get("in_tos") else {"receiver"}
     if serial and "receiver-install" not in done:
-        intake_pending = not rx.get("in_tos") and "receiver-intake" not in done
+        intake_pending = "receiver" in intake and "receiver-intake" not in done
         if intake_pending:
             if look.device("gnss_receiver", serial) is not None:
                 out.append(
@@ -338,7 +532,8 @@ def preflight(
             )
 
     # -- antenna + radome ---------------------------------------------------
-    if ant.get("serial") and "antenna-install" not in done:
+    ant_created = bool({"antenna", "antenna-station"} & intake)
+    if ant.get("serial") and "antenna-install" not in done and not ant_created:
         dev = _check_warehoused(
             look,
             what="antenna",
@@ -371,6 +566,7 @@ def preflight(
         and radome.upper() != "NONE"
         and ant.get("radome_serial")
         and "radome-install" not in done
+        and "radome" not in intake
     ):
         _check_warehoused(
             look,

@@ -5,9 +5,12 @@ sequence into one manifest-driven command so a technician (or CI) can stand up
 a brand-new station without an agent in the loop:
 
     add-tos-station  →  site + station + stations.cfg section
-    add-receiver     →  warehouse intake of the receiver
+    add-receiver     →  warehouse intake of the receiver (if TOS lacks its serial)
     move-device      →  install the receiver at the station
+    add-antenna      →  warehouse intake of the antenna (+ radome) if TOS lacks it
     move-device      →  install the warehouse antenna (+ its radome)
+                        (unknown antenna serial: add-antenna --station instead,
+                        with the synthetic antenna-<STID>-<date> serial)
     add-monument     →  survey mark (steel quadripod, etc.)
     replace-modem    →  telemetry router (RutOS probe)
     replace-sim      →  SIM / IP (RutOS probe)
@@ -22,8 +25,10 @@ own guards, defaults, and audit behaviour.
 
 The only inputs a human must supply are things that cannot be probed:
 the 4-char code + station name, surveyed coordinates (optional — the receiver's
-PVT fix is the fallback), the monument height, and which warehouse antenna to
-install. Everything else is read from the receiver (identity/uptime/PVT) or the
+PVT fix is the fallback), the monument height, and the antenna's model and
+serial. A device whose serial TOS does not hold is taken in automatically; one
+whose serial only NEARLY matches a TOS unit stops the run instead (see
+:func:`.onboard_preflight.plan_intake`). Everything else is read from the receiver (identity/uptime/PVT) or the
 router (model/serial/SIM).
 """
 
@@ -34,7 +39,7 @@ import shlex
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..septentrio.tcp_client import parse_elevation_mask  # noqa: F401 (re-export)
 
@@ -199,16 +204,17 @@ receiver:
   type: PolaRX5           # optional (default)
   control_port: 28784     # optional (default)
   lan_ip: 192.168.100.60  # receiver LAN IP behind the router (port-forward dest)
-  # in_tos: true          # receiver already bench-registered in the warehouse → skip add-receiver
+  # (no in_tos flag needed: a serial TOS does not hold is taken in automatically)
   # elevation_cutoff: 0   # site log §3; default = read from a PolaRx5 (getElevationMask)
 
 # port_forwards: [control, ftp, http]   # optional; default is all three (assumed if absent)
 
 antenna:
-  serial: "0015"          # warehouse-registered antenna serial (required for the install)
-  model: SEPVC6150L
+  serial: "0015"          # taken in to the warehouse if TOS lacks it; omit when
+                          # unknown → synthetic antenna-<STID>-<date> at the station
+  model: SEPVC6150L       # required
   radome: SCIS
-  radome_serial: A0390
+  radome_serial: A0390    # required with a known antenna serial; omit both → synthetic
   antenna_height: 0.0083  # ARP height (optional; 0.0 if omitted)
   # azimuth: 0.0          # site log §4 alignment from true N (default 0.0)
   # reference_point: BPA  # site log §4 ARP, only if warehouse intake did not set it
@@ -469,7 +475,10 @@ def _site_log_errors(data: Dict[str, Any]) -> List[str]:
 
     radome = (ant.get("radome") or "").strip()
     radome_serial = ant.get("radome_serial")
-    if radome and radome.upper() != "NONE" and not radome_serial:
+    if radome and radome.upper() != "NONE" and not radome_serial and ant.get("serial"):
+        # With an unknown antenna serial the radome is created beside it with a
+        # synthetic serial; a known-serial antenna is stocked, and so is its
+        # radome — it is moved (or taken in) by serial.
         errors.append(
             f"antenna.radome is {radome} but antenna.radome_serial is missing — the "
             "radome is installed by serial; without it site log §4 says NONE"
@@ -479,8 +488,10 @@ def _site_log_errors(data: Dict[str, Any]) -> List[str]:
             "antenna.radome_serial given but antenna.radome is NONE/absent — "
             "set antenna.radome to the radome model"
         )
-    if radome_serial and not ant.get("serial"):
-        errors.append("antenna.radome_serial needs antenna.serial (installed together)")
+    if ant and not ant.get("model"):
+        # Needed to take the antenna in (or create it at the station) when TOS
+        # does not hold the serial, and to check a stocked one against.
+        errors.append("antenna.model is required (IGS name, e.g. SEPPOLANT_X_MF)")
 
     mon = data.get("monument") or {}
     if mon.get("height") is not None:
@@ -866,6 +877,7 @@ STEP_KEYS = {
     "tectonic plate (site log §2)": "plate",
     "receiver warehouse intake": "receiver-intake",
     "receiver install": "receiver-install",
+    "antenna warehouse intake": "antenna-intake",
     "antenna install": "antenna-install",
     "radome install (site log §4)": "radome-install",
     "antenna reference point (site log §4)": "antenna-arp",
@@ -880,6 +892,9 @@ STEP_KEYS = {
     "SIM": "sim",
     "install visit": "install-visit",
 }
+
+#: Steps that create a device TOS lacked. Exempt from the resume drift check.
+INTAKE_STEP_KEYS = frozenset({"receiver-intake", "antenna-intake"})
 
 #: The ONE vitjun an onboarding records (bgo, 2026-12-10). Every device step
 #: runs with --no-vitjun; this visit, dated at the install instant with the
@@ -940,6 +955,111 @@ def _set_attr_step(
     )
 
 
+def intake_instant(start: str) -> str:
+    """The warehouse-intake instant for a device installed at ``start``.
+
+    One minute before the install, so the warehouse join is a real (if short)
+    period rather than a zero-length one closed at the instant it opened. A
+    bare date is noon downstream, as every cfg verb promotes it.
+    """
+    text = start if "T" in start else f"{start}T12:00:00"
+    return (datetime.fromisoformat(text) - timedelta(minutes=1)).strftime(
+        "%Y-%m-%dT%H:%M:%S"
+    )
+
+
+def _warehouse() -> str:
+    """The fleet's standard intake location (``B9 - Kjallari - Jörð``)."""
+    from ..cfg.operations import DEFAULT_WAREHOUSE
+
+    return str(DEFAULT_WAREHOUSE)
+
+
+def _synthetic_antenna_steps(
+    m: Dict[str, Any],
+    sid: str,
+    start: str,
+    participants: str,
+    intake: Set[str],
+    no_dry: List[str],
+) -> List[Step]:
+    """An antenna with no known serial: created AT the station.
+
+    ``add-antenna --station`` mints ``antenna-<STID>-<YYYYMMDD>`` from the
+    install date — the pinned start keeps it the same on a re-run — and joins
+    it with its height and azimuth. Its radome is created beside it when TOS
+    does not hold one (synthetic too when the manifest gives no serial), or
+    moved from the warehouse by serial when it does.
+    """
+    ant = m.get("antenna") or {}
+    radome = (ant.get("radome") or "").strip()
+    has_radome = bool(radome) and radome.upper() != "NONE"
+    argv = [
+        "add-antenna",
+        "--station",
+        sid,
+        "--model",
+        str(ant["model"]),
+        "--date-start",
+        start,
+    ]
+    if has_radome and "radome" in intake:
+        argv += ["--radome", radome]
+        if ant.get("radome_serial"):
+            argv += ["--radome-serial", str(ant["radome_serial"])]
+    else:
+        argv += ["--radome", "NONE"]
+    if ant.get("antenna_height") is not None:
+        argv += ["--antenna-height", str(ant["antenna_height"])]
+    if ant.get("azimuth") is not None:
+        argv += ["--azimuth", str(ant["azimuth"])]
+    steps = [
+        Step(
+            "antenna warehouse intake",
+            [],
+            "skipped: serial unknown — created at the station",
+        ),
+        Step(
+            "antenna install",
+            argv + no_dry,
+            f"model={ant['model']}, serial unknown → synthetic antenna-{sid}-<date>",
+        ),
+    ]
+    if not has_radome:
+        steps.append(Step("radome install (site log §4)", [], "skipped: no radome"))
+    elif "radome" in intake:
+        steps.append(
+            Step(
+                "radome install (site log §4)",
+                [],
+                f"created with the antenna (model={radome})",
+            )
+        )
+    else:
+        steps.append(
+            Step(
+                "radome install (site log §4)",
+                [
+                    "move-device",
+                    "--subtype",
+                    "radome",
+                    "--serial",
+                    str(ant["radome_serial"]),
+                    "--to",
+                    sid,
+                    "--date",
+                    start,
+                    "--participants",
+                    participants,
+                    "--no-vitjun",
+                ]
+                + no_dry,
+                f"model={radome}",
+            )
+        )
+    return steps
+
+
 def build_plan(
     m: Dict[str, Any],
     serial: str,
@@ -947,8 +1067,14 @@ def build_plan(
     dry_run: bool,
     elevation_cutoff: Optional[float] = None,
     coords_provisional: bool = False,
+    intake: Optional[Set[str]] = None,
 ) -> List[Step]:
     """Build the ordered step list from the manifest + probed serial.
+
+    ``intake`` is :func:`~.onboard_preflight.plan_intake`'s decision: which
+    devices TOS does not hold and the run creates. ``None`` (no TOS lookup,
+    e.g. ``--skip-preflight``) keeps the old assumption — the receiver is
+    taken in unless ``receiver.in_tos``, everything else is already stocked.
 
     ``elevation_cutoff`` is the PROBED tracking mask; ``receiver.
     elevation_cutoff`` in the manifest overrides it. ``coords_provisional``
@@ -964,6 +1090,11 @@ def build_plan(
     mon = m.get("monument") or {}
     router = m.get("router") or {}
     participants = m.get("participants") or "bgo@vedur.is"
+    if intake is None:
+        intake = set() if rx.get("in_tos") else {"receiver"}
+        if ant.get("model") and not ant.get("serial"):
+            intake.add("antenna-station")
+    taken_in_at = intake_instant(start)
 
     steps: List[Step] = []
     # Attribute writes run AFTER every device is joined. A failed run cannot
@@ -1045,14 +1176,13 @@ def build_plan(
             )
         )
 
-    # 2. Receiver warehouse intake (skip when the box is already in TOS, e.g.
-    #    a bench-intake spare — ``in_tos: true``).
-    if rx.get("in_tos"):
+    # 2. Receiver warehouse intake — only when TOS does not hold the serial.
+    if "receiver" not in intake:
         steps.append(
             Step(
                 "receiver warehouse intake",
                 [],
-                "skipped: receiver.in_tos (already registered)",
+                "skipped: receiver already in TOS",
             )
         )
     elif rx_probe:
@@ -1063,10 +1193,11 @@ def build_plan(
             "--probe-type",
             rx_type.lower(),
         ]
-        if m.get("date_start") or start:
-            argv += ["--date-start", start]
+        argv += ["--date-start", taken_in_at]
         argv += no_dry
-        steps.append(Step("receiver warehouse intake", argv))
+        steps.append(
+            Step("receiver warehouse intake", argv, "not in TOS — taken in first")
+        )
     else:
         steps.append(
             Step("receiver warehouse intake", [], "skipped: receiver.probe missing")
@@ -1106,8 +1237,46 @@ def build_plan(
     else:
         steps.append(Step("receiver install", [], "skipped: no probed serial"))
 
-    # 4. Antenna (+ radome) install from warehouse
-    if ant.get("serial"):
+    # 4. Antenna (+ radome). Unknown serial → created at the station with
+    #    the synthetic serial (it could never be found in a warehouse by it).
+    if "antenna-station" in intake:
+        steps.extend(
+            _synthetic_antenna_steps(m, sid, start, participants, intake, no_dry)
+        )
+    elif ant.get("serial"):
+        if "antenna" in intake:
+            argv = [
+                "add-antenna",
+                "--warehouse",
+                _warehouse(),
+                "--model",
+                str(ant.get("model") or ""),
+                "--serial",
+                str(ant["serial"]),
+            ]
+            radome = (ant.get("radome") or "").strip()
+            if "radome" in intake:
+                argv += [
+                    "--radome",
+                    radome,
+                    "--radome-serial",
+                    str(ant["radome_serial"]),
+                ]
+            else:
+                argv += ["--radome", "NONE"]
+            argv += ["--date-start", taken_in_at] + no_dry
+            what = "antenna + radome" if "radome" in intake else "antenna"
+            steps.append(
+                Step(
+                    "antenna warehouse intake",
+                    argv,
+                    f"{what} not in TOS — taken in first",
+                )
+            )
+        else:
+            steps.append(
+                Step("antenna warehouse intake", [], "skipped: antenna already in TOS")
+            )
         argv = [
             "move-device",
             "--subtype",
@@ -1157,6 +1326,16 @@ def build_plan(
         else:
             steps.append(Step("radome install (site log §4)", [], "skipped: no radome"))
 
+    else:
+        steps.append(
+            Step(
+                "antenna install",
+                [],
+                "skipped: antenna.serial and antenna.model missing",
+            )
+        )
+
+    if ant.get("serial") or "antenna-station" in intake:
         if ant.get("reference_point"):
             attrs.append(
                 _set_attr_step(
@@ -1176,8 +1355,6 @@ def build_plan(
                 attrs.append(
                     _set_attr_step(sid, "antenna", code, ant[key], title, no_dry)
                 )
-    else:
-        steps.append(Step("antenna install", [], "skipped: antenna.serial missing"))
 
     # 5. Monument
     if mon.get("height") is not None:
@@ -1684,6 +1861,7 @@ def onboard_station(args: argparse.Namespace) -> int:
         PreflightUnavailableError,
         already_installed,
         find_install_visit,
+        plan_intake,
         preflight,
     )
 
@@ -1946,6 +2124,30 @@ def onboard_station(args: argparse.Namespace) -> int:
                 "did not give it — the router step will be skipped"
             )
 
+    # ---- Which devices does TOS lack? (decides the intake steps) --------
+    # Read-only and fail-closed like the preflight it feeds: an unreadable
+    # TOS must not read as "nothing exists, create everything".
+    look: Any = None
+    intake: Optional[Set[str]] = None
+    intake_findings: List[Any] = []
+    if not skip_preflight:
+        done_so_far = (
+            set(journal.completed) if (resume and journal is not None) else set()
+        )
+        done_so_far.update(mark_done)
+        try:
+            look = _tos_lookup()
+            intake, intake_findings = plan_intake(m, serial or "", done_so_far, look)
+        except PreflightUnavailableError as exc:
+            warn(f"❌ TOS device lookup could not run: {exc}")
+            warn("   Nothing was written. Retry when TOS is reachable.")
+            return 1
+    else:
+        warn(
+            "⚠️  --skip-preflight: devices are assumed stocked in TOS (only the "
+            "receiver is taken in, unless receiver.in_tos)."
+        )
+
     plan = build_plan(
         m,
         serial or "",
@@ -1953,6 +2155,7 @@ def onboard_station(args: argparse.Namespace) -> int:
         dry_run,
         elevation_cutoff=cutoff,
         coords_provisional=coords_provisional,
+        intake=intake,
     )
     if dry_run and pf_step:
         plan = [pf_step] + plan
@@ -1973,7 +2176,12 @@ def onboard_station(args: argparse.Namespace) -> int:
         drifted = [
             (s, rec)
             for s in plan
-            if s.argv and (rec := journal.drift(s.key, s.argv)) is not None
+            # An intake step's argv depends on what TOS held when it was
+            # planned (the radome rides along only if it was missing too), so
+            # once it has run its argv is history, not a manifest value.
+            if s.argv
+            and s.key not in INTAKE_STEP_KEYS
+            and (rec := journal.drift(s.key, s.argv)) is not None
         ]
         if drifted:
             warn("❌ the manifest changed under steps that are already in TOS:")
@@ -1993,7 +2201,9 @@ def onboard_station(args: argparse.Namespace) -> int:
         warn("⚠️  --skip-preflight: TOS inputs NOT verified before writing.")
     else:
         try:
-            findings = preflight(m, serial or "", done, _tos_lookup())
+            findings = intake_findings + preflight(
+                m, serial or "", done, look or _tos_lookup(), intake=intake
+            )
         except PreflightUnavailableError as exc:
             warn(f"❌ TOS preflight could not run: {exc}")
             warn("   Nothing was written. Retry when TOS is reachable.")

@@ -708,6 +708,7 @@ def add_antenna(
     comment: Optional[str] = None,
     force: bool = False,
     dry_run: bool = True,
+    azimuth: Optional[str] = None,
     # Literal, NOT tostools.device.DEFAULT_ANTENNA_REFERENCE_POINT: a signature
     # default is evaluated at import time, so referencing it would need a
     # MODULE-level tostools import — and rek-d01's pinned tostools predates
@@ -896,6 +897,18 @@ def add_antenna(
             "child": int(ant_id),
             "response": join_resp,
         }
+        # Install-scoped geometry, as move-device opens it on a join: azimuth
+        # and both offsets (0.0 unless given). antenna_height is already in
+        # the creation attributes. A warehouse holds no geometry.
+        if station_id is not None:
+            result.tos_changes["install_attrs"] = open_install_scoped_attrs(
+                w,
+                int(ant_id),
+                "antenna",
+                eff_date,
+                values={"azimuth": str(azimuth) if azimuth is not None else None},
+                dry_run=dry_run,
+            )
     else:
         result.tos_changes["antenna_join"] = {
             "joined": False,
