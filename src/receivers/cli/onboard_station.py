@@ -1863,6 +1863,7 @@ def onboard_station(args: argparse.Namespace) -> int:
         find_install_visit,
         plan_intake,
         preflight,
+        recheck_absent,
     )
 
     dry_run = not args.no_dry_run
@@ -2318,6 +2319,19 @@ def onboard_station(args: argparse.Namespace) -> int:
                 )
                 journal.mark_done(step.key, step.argv)
                 continue
+        # Re-check an intake right before it creates anything: the plan is
+        # minutes old and TOS's index lags new devices.
+        if step.key in INTAKE_STEP_KEYS and not skip_preflight:
+            subtype = "gnss_receiver" if step.key == "receiver-intake" else "antenna"
+            unit = serial if step.key == "receiver-intake" else _flag(step.argv)
+            try:
+                why = recheck_absent(_tos_lookup(), subtype, unit or "")
+            except PreflightUnavailableError as exc:
+                why = f"TOS could not be read: {exc}"
+            if why:
+                warn(f"\n❌ [{i}/{len(plan)}] {step.title}: {why}")
+                warn("   Stopped before creating anything for this step.")
+                return 2
         # The install visit is POST + GET + PUT: a run that died in it may
         # have left the visit (or an empty one). Never write a second.
         if resume and step.key == "install-visit" and journal.failed == step.key:

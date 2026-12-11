@@ -412,11 +412,17 @@ class FakeLookup:
         self.parents = {100: self.WAREHOUSE, 101: self.WAREHOUSE}
         #: serial → [(id_entity, subtype, stored serial)] for near()
         self.near_hits: dict = {}
+        #: (station id_entity, subtype) → open child id, for open_child()
+        self.open_children: dict = {}
         self.fail = False
 
     def near(self, serial):
         self._check()
         return list(self.near_hits.get(serial, []))
+
+    def open_child(self, station_eid, subtype):
+        self._check()
+        return self.open_children.get((station_eid, subtype))
 
     def _check(self):
         from receivers.cli.onboard_preflight import PreflightUnavailableError
@@ -2240,15 +2246,21 @@ def test_tos_lookup_near_keeps_spelling_variants_and_their_type():
     ]
     subtypes = {9: "antenna", 100: "radome"}
 
+    terms = []
+
     class W:
         def _request(self, method, endpoint, **k):
             if method == "POST":
                 assert endpoint == "/basic_search/"
+                terms.append(k["data"]["search_term"])
                 return hits
             return {"code_entity_subtype": subtypes[int(endpoint.split("/")[2])]}
 
     look._w = W()
     assert look.near("0015") == [(9, "antenna", "SN 0015"), (100, "radome", "0015")]
+    # Asked with the raw AND the canonical spelling (the index's ranking of
+    # leading-zero / SN variants is undocumented); hits de-duplicated.
+    assert terms == ["0015", "15"]
 
 
 def test_tos_lookup_near_turns_a_failed_search_into_unavailable():
@@ -2263,3 +2275,61 @@ def test_tos_lookup_near_turns_a_failed_search_into_unavailable():
     look._w = Boom()
     with pytest.raises(pf.PreflightUnavailableError):
         look.near("0015")
+
+
+def test_resume_after_a_failed_synthetic_antenna_install_does_not_recreate_it(
+    orchestrated,
+):
+    """add-antenna --station created + joined the synthetic antenna, then died.
+    Its serial cannot be searched for, so the resume asks the station for an
+    open antenna — re-running would hit add-antenna's one-open-antenna guard."""
+    o = orchestrated
+    o.state["manifest"] = _synthetic_manifest()
+    o.state["manifest"]["date_start"] = START
+    o.state["fail_at"] = 4  # station, rx intake, rx install, ANTENNA (add-antenna)
+    assert o.go(apply=True) == 1
+    assert o.calls[-1][1][:3] == ["add-antenna", "--station", "GRNV"]
+    o.look.install("gnss_receiver", "4108674", 7)
+    o.look.gps["GRNV"] = 500
+    o.look.names[500] = "Grenivík"
+    o.look.open_children[(500, "antenna")] = 321
+    o.state["fail_at"] = None
+    n = len(o.calls)
+    assert o.go(apply=True, resume=True) == 0
+    assert "add-antenna" not in [a[0] for _, a in o.calls[n:]]
+    assert o.journal().complete
+
+
+def test_resume_reruns_a_synthetic_antenna_that_never_joined(orchestrated):
+    o = orchestrated
+    o.state["manifest"] = _synthetic_manifest()
+    o.state["manifest"]["date_start"] = START
+    o.state["fail_at"] = 4
+    assert o.go(apply=True) == 1
+    o.look.install("gnss_receiver", "4108674", 7)
+    o.look.gps["GRNV"] = 500
+    o.look.names[500] = "Grenivík"
+    o.state["fail_at"] = None
+    n = len(o.calls)
+    assert o.go(apply=True, resume=True) == 0
+    assert [a[:2] for _, a in o.calls[n:]][0] == ["add-antenna", "--station"]
+
+
+def test_a_device_registered_after_the_plan_stops_its_intake(orchestrated, monkeypatch):
+    """The plan said 'absent'; by the time the intake runs, it is in TOS."""
+    from receivers.cli import onboard_preflight as pf
+
+    o = orchestrated
+    o.look.devices.clear()
+
+    real = pf.plan_intake
+
+    def plan_then_register(*a, **k):
+        out = real(*a, **k)
+        o.look.devices[("antenna", "0015")] = _entity(100, model="SEPVC6150L")
+        return out
+
+    monkeypatch.setattr(pf, "plan_intake", plan_then_register)
+    assert o.go(apply=True) == 2
+    assert "add-antenna" not in [a[0] for _, a in o.calls]
+    assert "antenna-intake" not in o.journal().completed

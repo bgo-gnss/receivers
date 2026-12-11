@@ -75,6 +75,8 @@ class Lookup(Protocol):
 
     def near(self, serial: str) -> List[Tuple[int, str, str]]: ...
 
+    def open_child(self, station_eid: int, subtype: str) -> Optional[int]: ...
+
 
 def attr(entity: Dict[str, Any], code: str) -> Optional[str]:
     """Currently-open value of ``code`` on an entity payload."""
@@ -174,18 +176,25 @@ class TosLookup:
         ``serial_number`` hit rather than only the distance-0 one.
         """
         want = canon_serial(serial)
-        try:
-            hits = self._w._request(
-                "POST",
-                "/basic_search/",
-                data={"search_term": serial},
-                _force_send=True,
-            )
-        except Exception as exc:  # noqa: BLE001
-            raise PreflightUnavailableError(f"TOS serial search failed: {exc}") from exc
+        # Both spellings: how the fuzzy index ranks a leading-zero or "SN"
+        # variant is not documented, so ask with the raw AND the canonical form.
+        hits: List[Any] = []
+        for term in dict.fromkeys(t for t in (str(serial), want) if t):
+            try:
+                got = self._w._request(
+                    "POST",
+                    "/basic_search/",
+                    data={"search_term": term},
+                    _force_send=True,
+                )
+            except Exception as exc:  # noqa: BLE001
+                raise PreflightUnavailableError(
+                    f"TOS serial search failed: {exc}"
+                ) from exc
+            hits.extend(got if isinstance(got, list) else [])
         found: List[Tuple[int, str, str]] = []
         seen: Set[int] = set()
-        for hit in hits if isinstance(hits, list) else []:
+        for hit in hits:
             if not isinstance(hit, dict) or hit.get("code") != "serial_number":
                 continue
             stored = str(hit.get("value_varchar") or "")
@@ -201,6 +210,16 @@ class TosLookup:
             )
             found.append((int(eid), subtype, stored))
         return found
+
+    def open_child(self, station_eid: int, subtype: str) -> Optional[int]:
+        """An open ``subtype`` child of the station (the synthetic-antenna
+        resume check: its serial cannot be searched for)."""
+        from receivers.cfg.operations import _find_open_child
+
+        try:
+            return _find_open_child(self._w, int(station_eid), subtype)
+        except Exception as exc:  # noqa: BLE001
+            raise PreflightUnavailableError(f"TOS station read failed: {exc}") from exc
 
     def visits(self, id_entity: int) -> List[Dict[str, Any]]:
         """The entity's vitjun records (flat TOS-UI shape)."""
@@ -359,6 +378,25 @@ def _absent(
         )
     )
     return None
+
+
+def recheck_absent(look: Lookup, subtype: str, serial: str) -> Optional[str]:
+    """Just before an intake step runs: is the serial STILL absent?
+
+    The plan was decided minutes earlier and TOS's index lags new devices, so
+    a unit somebody registered in between must stop the run, not be
+    duplicated. Returns the reason to stop, or ``None`` to go ahead.
+    """
+    out: List[Finding] = []
+    absent = _absent(look, what=subtype, subtype=subtype, serial=serial, out=out)
+    if absent:
+        return None
+    if out:
+        return out[0].text
+    return (
+        f"{subtype} {serial!r} is in TOS now but was not when the plan was made — "
+        "somebody registered it meanwhile. Re-run (it will be moved, not taken in)"
+    )
 
 
 def plan_intake(
@@ -592,8 +630,16 @@ INSTALL_STEPS = {
 def already_installed(
     look: Lookup, sid: str, subtype: str, serial: str
 ) -> Optional[bool]:
-    """Is ``serial`` open-joined to station ``sid``? ``None`` = cannot tell."""
+    """Is ``serial`` open-joined to station ``sid``? ``None`` = cannot tell.
+
+    No serial (an antenna created at the station with a synthetic one, which
+    the search cannot find): does the station have an open ``subtype`` child?
+    """
     station_eid = look.gps_station(sid)
+    if not serial:
+        if station_eid is None:
+            return None
+        return look.open_child(station_eid, subtype) is not None
     dev = look.device(subtype, serial)
     if station_eid is None or dev is None:
         return None
