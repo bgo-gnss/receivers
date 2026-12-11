@@ -93,7 +93,23 @@ MONUMENT_KEYS = (
     "inscription",
     "marker_description",
 )
-ROUTER_KEYS = ("probe", "discover_phone_via")
+ROUTER_KEYS = (
+    "type",
+    "probe",
+    "discover_phone_via",
+    "ip",
+    "serial",
+    "model",
+    "iccid",
+    "provider",
+    "phone",
+)
+#: router.type values. ``teltonika`` (default when ``probe`` is given) reads
+#: modem + SIM from RutOS; ``milesight`` takes them from the manifest (the
+#: serial can be read from the router's API), since our Milesight client
+#: cannot read the ICCID (SVHC 2026-12-10).
+ROUTER_TYPES = ("teltonika", "milesight")
+MILESIGHT_DEFAULT_MODEL = "Milesight UR32L"
 GEOLOGY_KEYS = (
     "characteristic",
     "bedrock_type",
@@ -138,6 +154,14 @@ _STRING_FIELDS: Tuple[Tuple[Optional[str], str], ...] = (
     ("geology", "bedrock_type"),
     ("geology", "bedrock_condition"),
     ("router", "discover_phone_via"),
+    ("router", "type"),
+    ("router", "probe"),
+    ("router", "ip"),
+    ("router", "serial"),
+    ("router", "model"),
+    ("router", "iccid"),
+    ("router", "provider"),
+    ("router", "phone"),
 )
 #: Manifest fields coerced to float (a bool is refused — YAML ``yes`` is True).
 _FLOAT_FIELDS: Tuple[Tuple[Optional[str], str], ...] = (
@@ -198,9 +222,16 @@ monument:
   # inscription: "IMO GRNV"   # site log §1 marker inscription
   # marker_description: BRASS NAIL  # site log §1 (CHISELLED CROSS / DIVOT / BRASS NAIL …)
 
-router:
+router:                   # Teltonika: modem + SIM probed over RutOS
   probe: 10.4.1.250       # router IP for RutOS probe (modem + SIM); omit to skip
   # discover_phone_via: VFLS   # optional: discover the SIM's MSISDN via another station's inbox
+# router:                 # Milesight: modem + SIM from the manifest
+#   type: milesight
+#   ip: 10.6.2.12           # router IP (the receiver probe usually goes through it too)
+#   # serial: "6224E2844118"  # optional: read from the router's API when omitted
+#   iccid: "89354010260601230041"   # web UI Status → Cellular (QUOTE it)
+#   provider: Síminn
+#   # model: Milesight UR32L   # default
 
 # acquisition_mode: download   # optional (download | stream)
 # participants: [bgo@vedur.is, jbf@vedur.is]  # optional; vitjun participants (list or comma string), default bgo@vedur.is
@@ -375,6 +406,53 @@ def _type_errors(data: Dict[str, Any]) -> List[str]:
         errors.append(
             "lat/lon are 0/0 — that is a receiver's empty static slot, not a "
             "position; give the real coordinates or leave them out"
+        )
+    errors.extend(_router_errors(data.get("router") or {}))
+    return errors
+
+
+def router_kind(router: Dict[str, Any]) -> Optional[str]:
+    """``"teltonika"`` / ``"milesight"`` / ``None`` (no router block)."""
+    if not router:
+        return None
+    kind = str(router.get("type") or "").strip().lower()
+    if kind:
+        return kind
+    return "teltonika" if router.get("probe") else None
+
+
+def _router_errors(router: Dict[str, Any]) -> List[str]:
+    if not router:
+        return []
+    kind = router_kind(router)
+    if kind is None:
+        return ["router: give type (teltonika | milesight) or a RutOS probe IP"]
+    if kind not in ROUTER_TYPES:
+        return [f"router.type must be one of {', '.join(ROUTER_TYPES)}, got {kind!r}"]
+    if kind == "teltonika":
+        if not router.get("probe"):
+            return ["router.type teltonika needs router.probe (the RutOS IP)"]
+        extra = [k for k in ("ip", "serial", "iccid") if router.get(k)]
+        if extra:
+            return [
+                f"router.{'/'.join(extra)}: a Teltonika is probed — these are "
+                "Milesight-only keys (set type: milesight, or remove them)"
+            ]
+        return []
+    errors = []
+    if router.get("probe") or router.get("discover_phone_via"):
+        errors.append(
+            "router.probe/discover_phone_via are Teltonika (RutOS) only — a "
+            "Milesight takes ip/serial/iccid from the manifest"
+        )
+    if not router.get("ip"):
+        errors.append("router.type milesight needs router.ip")
+    iccid = router.get("iccid")
+    if iccid is not None and (
+        not isinstance(iccid, str) or not iccid.isdigit() or not 18 <= len(iccid) <= 22
+    ):
+        errors.append(
+            f"router.iccid must be the 18–22 digit ICCID as a quoted string, got {iccid!r}"
         )
     return errors
 
@@ -1147,44 +1225,8 @@ def build_plan(
     else:
         steps.append(Step("monument", [], "skipped: monument.height missing"))
 
-    # 6. Router / modem
-    if router.get("probe"):
-        argv = [
-            "replace-modem",
-            "--station",
-            sid,
-            "--probe",
-            str(router["probe"]),
-            "--date",
-            start,
-            "--participants",
-            participants,
-            "--no-vitjun",
-        ] + no_dry
-        steps.append(Step("router (modem)", argv))
-    else:
-        steps.append(Step("router (modem)", [], "skipped: router.probe missing"))
-
-    # 7. SIM (MSISDN discovered via another station's inbox when configured)
-    if router.get("probe"):
-        argv = [
-            "replace-sim",
-            "--station",
-            sid,
-            "--probe",
-            str(router["probe"]),
-        ]
-        if router.get("discover_phone_via"):
-            argv += [
-                "--discover-phone",
-                "--discover-phone-via",
-                str(router["discover_phone_via"]),
-            ]
-        argv += ["--date", start, "--participants", participants, "--no-vitjun"]
-        argv += no_dry
-        steps.append(Step("SIM", argv))
-    else:
-        steps.append(Step("SIM", [], "skipped: router.probe missing"))
+    # 6–7. Router / modem + SIM
+    steps += _router_steps(router, sid, start, participants, no_dry)
 
     # 8. The one install visit — LAST, so it records only what was installed
     # and a failed device step never leaves a visit claiming more.
@@ -1199,7 +1241,13 @@ def build_plan(
         installed.append(a)
     if mon.get("height") is not None:
         installed.append(f"monument {mon.get('model') or ''}".strip())
-    if router.get("probe"):
+    kind = router_kind(router)
+    if kind == "milesight" and router.get("serial"):
+        r = f"router {router.get('model') or MILESIGHT_DEFAULT_MODEL} {router['serial']}"
+        if router.get("iccid"):
+            r += f" + SIM {router['iccid']}"
+        installed.append(r)
+    elif kind == "teltonika":
         installed.append("router + SIM")
     visit_argv = [
         "visit",
@@ -1220,6 +1268,122 @@ def build_plan(
         visit_argv += ["--comment", "; ".join(installed)]
     visit = Step("install visit", visit_argv + no_dry, f"participants={participants}")
     return steps + attrs + [visit]
+
+
+def _router_steps(
+    router: Dict[str, Any],
+    sid: str,
+    start: str,
+    participants: str,
+    no_dry: List[str],
+) -> List[Step]:
+    """The modem + SIM steps for the manifest's router (see :data:`ROUTER_TYPES`).
+
+    Both run with --no-vitjun (the install visit records them) and the shared
+    install instant.
+    """
+    kind = router_kind(router)
+    tail = ["--date", start, "--participants", participants, "--no-vitjun"] + no_dry
+    if kind == "teltonika":
+        modem = Step(
+            "router (modem)",
+            ["replace-modem", "--station", sid, "--probe", str(router["probe"])] + tail,
+        )
+        argv = ["replace-sim", "--station", sid, "--probe", str(router["probe"])]
+        if router.get("discover_phone_via"):
+            argv += [
+                "--discover-phone",
+                "--discover-phone-via",
+                str(router["discover_phone_via"]),
+            ]
+        return [modem, Step("SIM", argv + tail)]
+    if kind == "milesight":
+        model = str(router.get("model") or MILESIGHT_DEFAULT_MODEL)
+        if router.get("serial"):
+            modem = Step(
+                "router (modem)",
+                [
+                    "replace-modem",
+                    "--station",
+                    sid,
+                    "--new-serial",
+                    str(router["serial"]),
+                    "--new-model",
+                    model,
+                    "--router-type",
+                    model,
+                    "--manufacturer",
+                    "Milesight",
+                    "--ip",
+                    str(router["ip"]),
+                ]
+                + tail,
+                f"model={model}",
+            )
+        else:
+            modem = Step(
+                "router (modem)",
+                [],
+                "skipped: router.serial missing and not readable from the router "
+                "(web UI Status → Overview)",
+            )
+        if router.get("iccid"):
+            argv = [
+                "replace-sim",
+                "--station",
+                sid,
+                "--serial",
+                str(router["iccid"]),
+                "--ip",
+                str(router["ip"]),
+                "--model",
+                "sim kort",
+            ]
+            if router.get("provider"):
+                argv += ["--provider", str(router["provider"])]
+            if router.get("phone"):
+                argv += ["--phone", str(router["phone"])]
+            sim = Step("SIM", argv + tail)
+        else:
+            sim = Step(
+                "SIM",
+                [],
+                "skipped: router.iccid missing (web UI Status → Cellular)",
+            )
+        return [modem, sim]
+    return [
+        Step("router (modem)", [], "skipped: no router in the manifest"),
+        Step("SIM", [], "skipped: no router in the manifest"),
+    ]
+
+
+def _milesight_serial(ip: str) -> Optional[str]:
+    """The router's serial from its API status summary, or None. Never raises."""
+    try:
+        from ..cfg.milesight_api import MilesightClient
+
+        with MilesightClient(ip) as client:
+            client.connect()
+            summary = client.get_config("yruo_status", base="summary")
+    except Exception:  # noqa: BLE001 — optional; the manifest can carry it
+        return None
+
+    def find(node: Any) -> Optional[str]:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if str(k).lower() == "sn" and isinstance(v, str) and v.strip():
+                    return v.strip()
+                hit = find(v)
+                if hit:
+                    return hit
+        elif isinstance(node, list):
+            for v in node:
+                hit = find(v)
+                if hit:
+                    return hit
+        return None
+
+    return find(summary)
 
 
 def _port_forward_step(m: Dict[str, Any], dry_run: bool) -> Optional[Step]:
@@ -1768,6 +1932,20 @@ def onboard_station(args: argparse.Namespace) -> int:
         )
 
     # ---- Build the plan --------------------------------------------------
+    # A Milesight's serial, when the manifest leaves it out, is read from the
+    # router's API (the ICCID is not readable there — it must be given).
+    router_m = m.get("router") or {}
+    if router_kind(router_m) == "milesight" and not router_m.get("serial"):
+        sn = _milesight_serial(str(router_m["ip"]))
+        if sn:
+            router_m["serial"] = sn
+            say(f"↳ router: Milesight serial={sn} (read from the router)")
+        else:
+            warn(
+                f"⚠️  router.serial missing and the Milesight at {router_m['ip']} "
+                "did not give it — the router step will be skipped"
+            )
+
     plan = build_plan(
         m,
         serial or "",

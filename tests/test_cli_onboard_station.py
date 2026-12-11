@@ -1793,3 +1793,158 @@ def test_resume_reruns_the_visit_when_none_was_written(orchestrated):
     n = len(o.calls)
     assert o.go(apply=True, resume=True) == 0
     assert [a[0] for _, a in o.calls[n:]] == ["visit"]
+
+
+# ---------------------------------------------------------------------------
+# Router from the manifest (SVHC 2026-12-10: a Milesight — the RutOS probe
+# does not apply, so modem + SIM were run by hand, a second off)
+# ---------------------------------------------------------------------------
+
+MILESIGHT = {
+    "type": "milesight",
+    "ip": "10.6.2.12",
+    "serial": "6224E2844118",
+    "iccid": "89354010260601230041",
+    "provider": "Síminn",
+}
+
+
+def _milesight_manifest(**router):
+    import copy
+
+    m = copy.deepcopy(FULL_MANIFEST)
+    m["router"] = {**MILESIGHT, **router}
+    return m
+
+
+def _router_manifest_errors(tmp_path, router_yaml: str):
+    path = _write_manifest(
+        tmp_path, "station_id: SVHC\nname: Svínafellsheiði\nrouter:\n" + router_yaml
+    )
+    with pytest.raises(ValueError) as exc:
+        load_manifest(path)
+    return str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "router_yaml, expected",
+    [
+        ("  type: milesight\n  iccid: '89354010260601230041'\n", "needs router.ip"),
+        ("  type: milesight\n  ip: 10.6.2.12\n  probe: 10.6.2.12\n", "Teltonika"),
+        ("  type: milesight\n  ip: 10.6.2.12\n  iccid: '8935'\n", "18–22 digit"),
+        (
+            "  type: milesight\n  ip: 10.6.2.12\n  iccid: 89354010260601230041\n",
+            "quoted",
+        ),
+        ("  probe: 10.4.1.250\n  iccid: '89354010260601230041'\n", "Milesight-only"),
+        ("  type: cisco\n  ip: 10.6.2.12\n", "router.type must be one of"),
+        ("  type: teltonika\n", "needs router.probe"),
+    ],
+)
+def test_router_manifest_validation(tmp_path, router_yaml, expected):
+    assert expected in _router_manifest_errors(tmp_path, router_yaml)
+
+
+def test_milesight_manifest_loads(tmp_path):
+    path = _write_manifest(
+        tmp_path,
+        "station_id: SVHC\nname: Svínafellsheiði\nrouter:\n  type: milesight\n"
+        "  ip: 10.6.2.12\n  iccid: '89354010260601230041'\n",
+    )
+    assert load_manifest(path)["router"]["type"] == "milesight"
+
+
+def test_milesight_router_steps_from_the_manifest():
+    plan = build_plan(_milesight_manifest(), "4104006", START, False)
+    by = {s.title: s for s in plan}
+    modem, sim = by["router (modem)"].argv, by["SIM"].argv
+    assert modem[0] == "replace-modem" and "--probe" not in modem
+    assert _flag(modem, "--new-serial") == "6224E2844118"
+    assert _flag(modem, "--new-model") == "Milesight UR32L"
+    assert _flag(modem, "--router-type") == "Milesight UR32L"
+    assert _flag(modem, "--manufacturer") == "Milesight"
+    assert _flag(modem, "--ip") == "10.6.2.12"
+    assert sim[0] == "replace-sim" and "--probe" not in sim
+    assert _flag(sim, "--serial") == "89354010260601230041"
+    assert _flag(sim, "--ip") == "10.6.2.12"
+    assert _flag(sim, "--provider") == "Síminn"
+    assert _flag(sim, "--model") == "sim kort"
+    for argv in (modem, sim):
+        assert _flag(argv, "--date") == START
+        assert "--no-vitjun" in argv and "--no-dry-run" in argv
+    comment = _flag(plan[-1].argv, "--comment")
+    assert "6224E2844118" in comment and "89354010260601230041" in comment
+
+
+def test_milesight_steps_parse_through_the_real_parser():
+    from receivers.cli import onboard_station as mod
+
+    parser = mod._build_cfg_parser()
+    for step in build_plan(_milesight_manifest(), "4104006", START, False):
+        if step.argv and step.runner == "cfg":
+            parser.parse_args(["cfg", *step.argv])
+
+
+def test_milesight_without_iccid_skips_only_the_sim():
+    m = _milesight_manifest()
+    m["router"].pop("iccid")
+    by = {s.title: s for s in build_plan(m, "4104006", START, False)}
+    assert by["SIM"].argv == [] and "iccid" in by["SIM"].note
+    assert by["router (modem)"].argv
+
+
+def test_milesight_needs_no_port_forward_pre_step():
+    m = _milesight_manifest()
+    m["receiver"] = {"probe": "10.6.2.12", "lan_ip": "192.168.100.60"}
+    assert _port_forward_step(m, dry_run=False) is None
+
+
+def test_milesight_serial_is_read_from_the_router(orchestrated, monkeypatch):
+    from receivers.cli import onboard_station as mod
+
+    router = dict(MILESIGHT)
+    router.pop("serial")
+    orchestrated.state["manifest"]["router"] = router
+    monkeypatch.setattr(mod, "_milesight_serial", lambda ip: "6224E2844118")
+    assert orchestrated.go(apply=True) == 0
+    modem = next(a for _, a in orchestrated.calls if a[0] == "replace-modem")
+    assert _flag(modem, "--new-serial") == "6224E2844118"
+
+
+def test_unreadable_milesight_serial_skips_the_modem(orchestrated, monkeypatch):
+    from receivers.cli import onboard_station as mod
+
+    router = dict(MILESIGHT)
+    router.pop("serial")
+    orchestrated.state["manifest"]["router"] = router
+    monkeypatch.setattr(mod, "_milesight_serial", lambda ip: None)
+    assert orchestrated.go(apply=True) == 0
+    assert all(a[0] != "replace-modem" for _, a in orchestrated.calls)
+    assert any(a[0] == "replace-sim" for _, a in orchestrated.calls)
+
+
+def test_milesight_serial_parser_finds_sn(monkeypatch):
+    """_milesight_serial walks the yruo_status summary for 'sn' (as read live
+    from SVHC's UR32L, 2026-12-10)."""
+    from receivers.cfg import milesight_api
+    from receivers.cli import onboard_station as mod
+
+    class Client:
+        def __init__(self, ip):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def connect(self):
+            return self
+
+        def get_config(self, core, base=None):
+            assert (core, base) == ("yruo_status", "summary")
+            return [{"type": "x", "value": {"system": {"sn": "6224E2844118"}}}]
+
+    monkeypatch.setattr(milesight_api, "MilesightClient", Client)
+    assert mod._milesight_serial("10.6.2.12") == "6224E2844118"
