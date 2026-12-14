@@ -232,6 +232,73 @@
                 }
               }
             ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Receiver"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "blue",
+                  "mode": "fixed"
+                }
+              },
+              {
+                "id": "min",
+                "value": 8
+              },
+              {
+                "id": "max",
+                "value": 16
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Battery est. (rx + offset)"
+            },
+            "properties": [
+              {
+                "id": "min",
+                "value": 8
+              },
+              {
+                "id": "max",
+                "value": 18
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "red",
+                      "value": null
+                    },
+                    {
+                      "color": "yellow",
+                      "value": 11.6
+                    },
+                    {
+                      "color": "green",
+                      "value": 12.0
+                    },
+                    {
+                      "color": "yellow",
+                      "value": 15
+                    },
+                    {
+                      "color": "red",
+                      "value": 16
+                    }
+                  ]
+                }
+              }
+            ]
           }
         ]
       },
@@ -299,10 +366,33 @@
           "rawQuery": true,
           "rawSql": "SELECT p.voltage as \"DC/DC 24V\"\nFROM block_power_status p\nWHERE p.sid = '$station'\n  AND '$power_type' = 'dcdc24'\n  AND $__timeFilter(p.ts)\nORDER BY p.ts DESC\nLIMIT 1",
           "refId": "D"
+        },
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "gps_health"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT p.voltage AS \"Receiver\"\nFROM block_power_status p\nWHERE p.sid = '$station'\n  AND '$power_type' = 'station'\n  AND $__timeFilter(p.ts)\nORDER BY p.ts DESC\nLIMIT 1",
+          "refId": "E"
+        },
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "gps_health"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT p.voltage + s.voltage_offset AS \"Battery est. (rx + offset)\"\nFROM block_power_status p\nJOIN stations s ON s.sid = p.sid\nWHERE p.sid = '$station'\n  AND '$power_type' = 'station'\n  AND $__timeFilter(p.ts)\nORDER BY p.ts DESC\nLIMIT 1",
+          "refId": "F"
         }
       ],
       "title": "Current Voltage - $station",
-      "type": "gauge"
+      "type": "gauge",
+      "description": "For stations with station-specific voltage limits (stations.cfg voltage_thresholds; e.g. SVIN) the receiver sits below its supply (long cable / logger in the feed). 'Receiver' is the raw PowerStatus value; 'Battery est. (rx + offset)' is receiver + the station's measured offset, an ESTIMATE of the battery voltage, coloured with 12 V lead-acid limits (11.6 / 12.0 / 15 / 16 V). Health status uses the station limits on the receiver value; see the title of the history panel."
     },
     {
       "datasource": {
@@ -1754,6 +1844,86 @@
           {
             "matcher": {
               "id": "byName",
+              "options": "Receiver"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "blue",
+                  "mode": "fixed"
+                }
+              },
+              {
+                "id": "custom.thresholdsStyle",
+                "value": {
+                  "mode": "off"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Battery est. (rx + offset)"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "green",
+                  "mode": "fixed"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    10,
+                    10
+                  ],
+                  "fill": "dash"
+                }
+              },
+              {
+                "id": "custom.thresholdsStyle",
+                "value": {
+                  "mode": "line"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "red",
+                      "value": null
+                    },
+                    {
+                      "color": "yellow",
+                      "value": 11.6
+                    },
+                    {
+                      "color": "green",
+                      "value": 12.0
+                    },
+                    {
+                      "color": "yellow",
+                      "value": 15
+                    },
+                    {
+                      "color": "red",
+                      "value": 16
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
               "options": "Ping"
             },
             "properties": [
@@ -2035,6 +2205,28 @@
           "editorMode": "code",
           "format": "time_series",
           "rawQuery": true,
+          "rawSql": "SELECT\n  ts AS time,\n  voltage AS \"Receiver\"\nFROM block_power_status\nWHERE sid = '$station'\n  AND '$power_type' = 'station'\n  AND $__timeFilter(ts)\nORDER BY ts",
+          "refId": "G"
+        },
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "gps_health"
+          },
+          "editorMode": "code",
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "SELECT\n  p.ts AS time,\n  p.voltage + s.voltage_offset AS \"Battery est. (rx + offset)\"\nFROM block_power_status p\nJOIN stations s ON s.sid = p.sid\nWHERE p.sid = '$station'\n  AND '$power_type' = 'station'\n  AND $__timeFilter(p.ts)\nORDER BY p.ts",
+          "refId": "H"
+        },
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "gps_health"
+          },
+          "editorMode": "code",
+          "format": "time_series",
+          "rawQuery": true,
           "rawSql": "SELECT\n  p.ts AS time,\n  CASE\n    WHEN p.is_online IS FALSE THEN NULL\n    WHEN COALESCE(po.health_status, 'ok') = 'ok' THEN 1.0\n    ELSE 0.5\n  END AS \"Ping\"\nFROM block_ping_status p\nLEFT JOIN LATERAL (\n  SELECT health_status\n  FROM block_port_status\n  WHERE sid = p.sid\n    AND ts <= p.ts\n    AND ts > p.ts - interval '15 minutes'\n  ORDER BY ts DESC\n  LIMIT 1\n) po ON TRUE\nWHERE p.sid = '$station'\n  AND $__timeFilter(p.ts)\nORDER BY p.ts",
           "refId": "E"
         },
@@ -2050,7 +2242,8 @@
           "refId": "F"
         }
       ],
-      "title": "Voltage History - $station",
+      "description": "For stations with station-specific voltage limits (stations.cfg voltage_thresholds; e.g. SVIN) the receiver sits below its supply (long cable / logger in the feed). 'Receiver' is the raw PowerStatus value; 'Battery est. (rx + offset)' is receiver + the station's measured offset, an ESTIMATE of the battery voltage, coloured with 12 V lead-acid limits (11.6 / 12.0 / 15 / 16 V). Health status uses the station limits on the receiver value; see the title of the history panel.",
+      "title": "Voltage History - $station${voltage_label}",
       "type": "timeseries"
     },
     {
@@ -2965,14 +3158,34 @@
           "type": "grafana-postgresql-datasource",
           "uid": "gps_health"
         },
-        "definition": "SELECT COALESCE(power_type, 'battery') FROM stations WHERE sid = '$station'",
+        "definition": "SELECT CASE WHEN voltage_warning_low IS NOT NULL THEN 'station' ELSE COALESCE(power_type, 'battery') END FROM stations WHERE sid = '$station'",
         "hide": 2,
         "includeAll": false,
         "label": "Power Type",
         "multi": false,
         "name": "power_type",
         "options": [],
-        "query": "SELECT COALESCE(power_type, 'battery') FROM stations WHERE sid = '$station'",
+        "query": "SELECT CASE WHEN voltage_warning_low IS NOT NULL THEN 'station' ELSE COALESCE(power_type, 'battery') END FROM stations WHERE sid = '$station'",
+        "refresh": 2,
+        "regex": "",
+        "skipUrlSync": false,
+        "sort": 0,
+        "type": "query"
+      },
+      {
+        "current": {},
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "gps_health"
+        },
+        "definition": "SELECT COALESCE(' | station-specific voltage limits ' || voltage_critical_low || '/' || voltage_warning_low || '/' || voltage_warning_high || '/' || voltage_critical_high || ' V at the receiver; battery ~ receiver + ' || voltage_offset || ' V (' || COALESCE(voltage_basis, 'see stations.cfg') || ')', ' ') FROM stations WHERE sid = '$station'",
+        "hide": 2,
+        "includeAll": false,
+        "label": "voltage_label",
+        "multi": false,
+        "name": "voltage_label",
+        "options": [],
+        "query": "SELECT COALESCE(' | station-specific voltage limits ' || voltage_critical_low || '/' || voltage_warning_low || '/' || voltage_warning_high || '/' || voltage_critical_high || ' V at the receiver; battery ~ receiver + ' || voltage_offset || ' V (' || COALESCE(voltage_basis, 'see stations.cfg') || ')', ' ') FROM stations WHERE sid = '$station'",
         "refresh": 2,
         "regex": "",
         "skipUrlSync": false,

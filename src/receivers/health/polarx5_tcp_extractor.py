@@ -191,12 +191,15 @@ class PolaRX5TCPExtractor:
         # Initialize centralized metric checker for consistent threshold evaluation
         # Load thresholds with receiver-type and power-type overrides
         power_type = None
+        self.voltage_override = None
         try:
             from ..config_utils import get_station_config
+            from .voltage_override import safe_parse_voltage_override
 
             cfg = get_station_config(station_id, silent=True)
             if cfg:
                 power_type = cfg.get("power_type") or None
+                self.voltage_override = safe_parse_voltage_override(cfg, station_id)
                 if cfg.get("tcp_username"):
                     self.tcp_username = cfg["tcp_username"]
                 if cfg.get("tcp_password"):
@@ -214,7 +217,11 @@ class PolaRX5TCPExtractor:
             self.firmware_version = station_raw.get("receiver_firmware_version") or None
         except Exception as e:
             self.logger.debug(f"Could not read firmware_version from stations.cfg: {e}")
-        config = load_thresholds(receiver_type="PolaRX5", power_type=power_type)
+        config = load_thresholds(
+            receiver_type="PolaRX5",
+            power_type=power_type,
+            voltage_override=self.voltage_override,
+        )
         self.metric_checker = MetricChecker(config)
 
         # Port configuration for status checks

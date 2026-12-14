@@ -50,9 +50,19 @@ def gather_comprehensive_health(
     power_type = station_config.get("power_type", "battery")
     health["power_type"] = power_type
 
+    # Station-specific voltage thresholds (stations.cfg voltage_thresholds): the
+    # extractor already judged the voltage with them; label the power metric so
+    # the output says the limits are station-specific and shows the supply-side
+    # (battery-equivalent) voltage next to the receiver reading.
+    from .voltage_override import annotate_power_metric, safe_parse_voltage_override
+
+    voltage_override = safe_parse_voltage_override(station_config, station_id)
+    annotate_power_metric(health, voltage_override)
+
     # For mains-powered stations, voltage thresholds don't apply —
     # override voltage status to "ok" so it doesn't trigger alerts.
-    if power_type == "mains":
+    # An explicit station override takes precedence over this blanket rule.
+    if power_type == "mains" and voltage_override is None:
         metrics = health.get("metrics", {})
         power = metrics.get("power")
         if isinstance(power, dict) and "voltage" in power:

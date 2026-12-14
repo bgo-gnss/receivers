@@ -73,8 +73,10 @@ class G10HTTPExtractor:
         from .metrics import load_thresholds
 
         power_type = None
+        voltage_override = None
         try:
             from ..config_utils import get_station_config
+            from .voltage_override import safe_parse_voltage_override
 
             # silent=True: power_type is supplementary, and station_id may be a
             # probe placeholder with no cfg section — matches the PolaRX5
@@ -82,9 +84,14 @@ class G10HTTPExtractor:
             cfg = get_station_config(station_id, silent=True)
             if cfg:
                 power_type = cfg.get("power_type") or None
+                voltage_override = safe_parse_voltage_override(cfg, station_id)
         except Exception:
             pass
-        config = load_thresholds(receiver_type="G10", power_type=power_type)
+        config = load_thresholds(
+            receiver_type="G10",
+            power_type=power_type,
+            voltage_override=voltage_override,
+        )
         self.metric_checker = MetricChecker(config)
 
     def extract_health_data(self) -> Dict[str, Any]:

@@ -113,11 +113,16 @@ class HealthDatabaseWriter:
         http_port = None
         station_name = None
         station_owner = None
+        cfg_loaded = False
+        voltage_override = None
         try:
             from ..config_utils import get_station_config
+            from .voltage_override import safe_parse_voltage_override
 
             cfg = get_station_config(station_id)
             if cfg:
+                cfg_loaded = True
+                voltage_override = safe_parse_voltage_override(cfg, station_id)
                 station_name = cfg.get("station_name") or None
                 # Don't store SID as station_name (config fallback)
                 if station_name == station_id:
@@ -197,11 +202,67 @@ class HealthDatabaseWriter:
                 )
                 self._conn.commit()
                 self._station_cache.add(station_id)
-                return True
         except Exception as e:
             self.logger.error(f"Failed to ensure station {station_id}: {e}")
             self._conn.rollback()
             return False
+
+        # Separate statement so a database without the migration-082 columns
+        # never blocks the station upsert (and with it every health write).
+        # Only when stations.cfg actually loaded: a transient config failure
+        # must not wipe a station's thresholds; a removed override clears them.
+        if cfg_loaded:
+            self._sync_voltage_override(station_id, voltage_override)
+        return True
+
+    def _sync_voltage_override(self, station_id: str, override: Any) -> None:
+        """Mirror the stations.cfg voltage override into the stations table.
+
+        Writes NULLs when the station has no override, so removing it from
+        stations.cfg returns the station to its power_type thresholds. Failure
+        (e.g. migration 082 not applied) is logged once and swallowed.
+        """
+        conn = self._conn
+        if conn is None or getattr(self, "_voltage_override_unsupported", False):
+            return
+        values = (
+            (
+                override.critical_low,
+                override.warning_low,
+                override.warning_high,
+                override.critical_high,
+                override.offset,
+                override.basis or None,
+            )
+            if override is not None
+            else (None, None, None, None, None, None)
+        )
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE stations SET
+                        voltage_critical_low = %s,
+                        voltage_warning_low = %s,
+                        voltage_warning_high = %s,
+                        voltage_critical_high = %s,
+                        voltage_offset = %s,
+                        voltage_basis = %s
+                    WHERE sid = %s
+                    """,
+                    (*values, station_id),
+                )
+            conn.commit()
+        except Exception as e:
+            self._voltage_override_unsupported = True
+            self.logger.warning(
+                f"Could not sync voltage override for {station_id} "
+                f"(migration 082 applied?); skipping for this writer: {e}"
+            )
+            try:
+                conn.rollback()
+            except Exception:  # noqa: BLE001
+                pass
 
     def _update_station_identity(
         self, station_id: str, timestamp: Any, identity: Dict[str, Any]
