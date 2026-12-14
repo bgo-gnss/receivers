@@ -36,7 +36,10 @@ import os
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
+
+if TYPE_CHECKING:
+    from .voltage_override import StationVoltageOverride
 
 logger = logging.getLogger(__name__)
 
@@ -198,6 +201,7 @@ def load_thresholds(
     receiver_type: Optional[str] = None,  # noqa: ARG001 — backward compat
     config_path: Optional[Path] = None,  # noqa: ARG001 — backward compat
     power_type: Optional[str] = None,
+    voltage_override: Optional["StationVoltageOverride"] = None,
 ) -> ThresholdConfig:
     """Load threshold configuration from database.cfg.
 
@@ -205,11 +209,15 @@ def load_thresholds(
     1. ThresholdConfig dataclass defaults
     2. database.cfg threshold sections ([voltage], [temperature], etc.)
     3. database.cfg power-type voltage section ([voltage_dcdc], [voltage_mains])
+    4. station-specific ``voltage_override`` (stations.cfg ``voltage_thresholds``),
+       which replaces all four voltage limits — see ``voltage_override.py``
 
     Args:
         receiver_type: Ignored (kept for backward compatibility).
         config_path: Ignored (kept for backward compatibility).
         power_type: Power type ('battery', 'dcdc', 'dcdc24', 'mains') for voltage overrides.
+        voltage_override: Station-specific receiver-side voltage limits (wins over
+            power_type).
 
     Returns:
         ThresholdConfig with merged values.
@@ -297,6 +305,12 @@ def load_thresholds(
             v = _getfloat(section, key)
             if v is not None:
                 setattr(config, attr, v)
+
+    if voltage_override is not None:
+        config.voltage_critical_low = voltage_override.critical_low
+        config.voltage_warning_low = voltage_override.warning_low
+        config.voltage_warning_high = voltage_override.warning_high
+        config.voltage_critical_high = voltage_override.critical_high
 
     return config
 
@@ -389,9 +403,11 @@ class MetricChecker:
                 status=HealthStatus.UNKNOWN,
                 value=None,
                 unit="V",
-                message=f"❓ Station volt UNKNOWN - {station} voltage unavailable"
-                if station
-                else "❓ Voltage unavailable",
+                message=(
+                    f"❓ Station volt UNKNOWN - {station} voltage unavailable"
+                    if station
+                    else "❓ Voltage unavailable"
+                ),
                 performance_data="",
             )
 
@@ -469,9 +485,11 @@ class MetricChecker:
                 status=HealthStatus.UNKNOWN,
                 value=None,
                 unit=unit,
-                message=f"❓ Station temp UNKNOWN - {station} temperature unavailable"
-                if station
-                else "❓ Temperature unavailable",
+                message=(
+                    f"❓ Station temp UNKNOWN - {station} temperature unavailable"
+                    if station
+                    else "❓ Temperature unavailable"
+                ),
                 performance_data="",
             )
 
@@ -547,9 +565,11 @@ class MetricChecker:
                 status=HealthStatus.UNKNOWN,
                 value=None,
                 unit="%",
-                message=f"❓ CPU load UNKNOWN - {station} CPU data unavailable"
-                if station
-                else "❓ CPU load unavailable",
+                message=(
+                    f"❓ CPU load UNKNOWN - {station} CPU data unavailable"
+                    if station
+                    else "❓ CPU load unavailable"
+                ),
                 performance_data="",
             )
 
@@ -606,9 +626,11 @@ class MetricChecker:
                 status=HealthStatus.UNKNOWN,
                 value=None,
                 unit="",
-                message=f"❓ Satellite status UNKNOWN - {station} satellite data unavailable"
-                if station
-                else "❓ Satellite data unavailable",
+                message=(
+                    f"❓ Satellite status UNKNOWN - {station} satellite data unavailable"
+                    if station
+                    else "❓ Satellite data unavailable"
+                ),
                 performance_data="",
             )
 
@@ -728,9 +750,11 @@ class MetricChecker:
                 status=HealthStatus.UNKNOWN,
                 value=None,
                 unit="%",
-                message=f"❓ Logging status UNKNOWN - {station_prefix}logging data unavailable"
-                if station
-                else "❓ Logging data unavailable",
+                message=(
+                    f"❓ Logging status UNKNOWN - {station_prefix}logging data unavailable"
+                    if station
+                    else "❓ Logging data unavailable"
+                ),
                 performance_data="",
             )
 
@@ -795,9 +819,11 @@ class MetricChecker:
                 status=HealthStatus.UNKNOWN,
                 value=None,
                 unit="",
-                message=f"❓ Station position UNKNOWN - {station_prefix}position data unavailable"
-                if station
-                else "❓ Position data unavailable",
+                message=(
+                    f"❓ Station position UNKNOWN - {station_prefix}position data unavailable"
+                    if station
+                    else "❓ Position data unavailable"
+                ),
                 performance_data="",
             )
 
@@ -963,9 +989,11 @@ class MetricChecker:
                 status=HealthStatus.UNKNOWN,
                 value=None,
                 unit="",
-                message=f"❓ Receiver status UNKNOWN - {station_prefix}port data unavailable"
-                if station
-                else "❓ Port data unavailable",
+                message=(
+                    f"❓ Receiver status UNKNOWN - {station_prefix}port data unavailable"
+                    if station
+                    else "❓ Port data unavailable"
+                ),
                 performance_data="",
             )
 

@@ -54,9 +54,22 @@ class RxToolsExtractor:
         self.logger = logging.getLogger(f"receivers.health.rxtools.{station_id}")
 
         from .metrics import MetricChecker, load_thresholds
+        from .voltage_override import safe_parse_voltage_override
 
+        if config is None and station_id != "UNKNOWN":
+            # The SBF-decode fallback constructs this without a config; judge the
+            # station by its own power_type/override, as the TCP path does.
+            try:
+                from ..config_utils import get_station_config
+
+                config = get_station_config(station_id, silent=True)
+            except Exception as e:  # noqa: BLE001 — supplementary
+                self.logger.debug(f"Could not load station config: {e}")
         power_type = (config or {}).get("power_type")
-        thresholds = load_thresholds(power_type=power_type)
+        voltage_override = safe_parse_voltage_override(config, station_id)
+        thresholds = load_thresholds(
+            power_type=power_type, voltage_override=voltage_override
+        )
         self._checker = MetricChecker(thresholds)
 
     def check_rxtools_available(self) -> bool:

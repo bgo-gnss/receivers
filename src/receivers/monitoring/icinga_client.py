@@ -448,8 +448,33 @@ class IcingaClient:
             All threshold parameters are deprecated.
             Thresholds are now managed by the centralized MetricChecker.
         """
-        result = self.metric_checker.check_voltage(voltage, station=station)
+        result = self._voltage_checker_for(station).check_voltage(
+            voltage, station=station
+        )
         return self._send_metric_check(station, "Station volt", result)
+
+    def _voltage_checker_for(self, station: str) -> MetricChecker:
+        """Fleet checker, or one with the station's own voltage limits.
+
+        A station with ``voltage_thresholds`` in stations.cfg (e.g. SVIN, whose
+        receiver sits ~1.4 V below its battery) is judged by those limits here
+        too, so Icinga agrees with the health status and the dashboards.
+        """
+        from ..health.voltage_override import load_station_voltage_override
+
+        override = load_station_voltage_override(station)
+        if override is None:
+            return self.metric_checker
+        import dataclasses
+
+        cfg = dataclasses.replace(
+            self.metric_checker.config,
+            voltage_critical_low=override.critical_low,
+            voltage_warning_low=override.warning_low,
+            voltage_warning_high=override.warning_high,
+            voltage_critical_high=override.critical_high,
+        )
+        return MetricChecker(cfg)
 
     def send_satellite_check(
         self,

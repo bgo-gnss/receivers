@@ -864,6 +864,7 @@ mkdir -p ~/.config/gpsconfig
   - Default refresh: 10s, filters: Area, Station, Receiver (NONE=missing), Antenna (NONE=missing), Status Filter
   - "Reset Filters" button in nav bar resets all filters to defaults
   - **Ping tolerance**: `station_connectivity` view requires 2 consecutive failed pings before reporting offline (prevents false-offline on lossy 3G/4G links)
+  - **Station-specific voltage limits**: a receiver below its supply (e.g. SVIN, 200 m cable + Campbell CR6, ~1.38 V drop) carries `voltage_thresholds`/`voltage_offset`/`voltage_basis` in stations.cfg; they win over `power_type` in extractors, Icinga and the migration-082 view. See `docs/monitoring/station-voltage-override.md`
 - **Icinga 2**: Health data can be sent to monitoring endpoints
 - **JSON logging**: Structured output for log aggregation systems
 - **Email alerts**: Integration with gps-validation@vedur.is
